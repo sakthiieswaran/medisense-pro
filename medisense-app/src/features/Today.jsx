@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import {
   COLORS, SPRING_UI, Card, MotionCard, Heading, StatChip, IconBadge, PinnedCardHeader,
-  RingProgress, TripleStat, EmptyState, fmtDateLong, todayISO, toast, TrendPill, round1,
+  RingProgress, TripleStat, EmptyState, fmtDateLong, to12h, todayISO, toast, TrendPill, round1,
 } from "../shared.jsx";
 import { todaysSchedule, computeAdherence } from "../data/seed.js";
 import { VITAL_METRICS, metricSeries, seriesStats, healthTrendSummaries, importantAlerts } from "../data/healthRecords.js";
@@ -84,7 +84,7 @@ function HealthSnapshotCard({ patient, favoriteMetrics, goTo }) {
       {favoriteMetrics.length === 0 ? (
         <EmptyState icon={HeartPulse} title="No metrics selected" body="Choose favorite metrics in Customize Today to see them here." />
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
           {favoriteMetrics.map((key) => {
             const def = VITAL_METRICS[key];
             if (!def) return null;
@@ -456,7 +456,7 @@ function AppointmentCard({ data, patient, goTo }) {
       <PinnedCardHeader icon={CalendarDays} label="Upcoming Appointment" tint={COLORS.infoSoft} fg={COLORS.info} />
       <div className="text-[16px] font-semibold mt-2">{patient.nextVisit.type || "Visit"}{doctor ? ` with ${doctor.name}` : ""}</div>
       <div className="text-[13.5px] mt-1" style={{ color: COLORS.inkSoft }}>
-        {patient.nextVisit.date} at {patient.nextVisit.time}{patient.nextVisit.location ? ` · ${patient.nextVisit.location}` : ""}
+        {fmtDateLong(patient.nextVisit.date)} at {to12h(patient.nextVisit.time)}{patient.nextVisit.location ? ` · ${patient.nextVisit.location}` : ""}
       </div>
     </MotionCard>
   );
@@ -554,33 +554,42 @@ export function CustomizeToday({ patient, updatePatient, onClose }) {
   );
 }
 
+function normalizeContact(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean ? { name: clean, relation: "", phone: "" } : null;
+  }
+  return raw?.name ? raw : null;
+}
+
 function EmergencySosModal({ patient, doctor, onClose }) {
   const allergies = patient.records?.allergies || [];
   const conditions = patient.records?.conditions || [];
   const activeMeds = (patient.medications || []).filter((m) => m.active);
-  const contact = patient.emergencyContact || {};
+  const contact = normalizeContact(patient.emergencyContact);
 
   return (
-    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <Card role="dialog" aria-modal="true" aria-label="Emergency Medical Summary" className="w-full max-w-lg max-h-[88vh] overflow-y-auto p-6">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-2">
-            <span className="w-9 h-9 rounded-full flex items-center justify-center" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}>
+    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4">
+      <Card role="dialog" aria-modal="true" aria-label="Emergency Medical Summary" className="w-full max-w-lg max-h-[90vh] overflow-y-auto p-4 sm:p-6">
+        <div className="flex items-center justify-between mb-3 gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}>
               <ShieldAlert size={18} />
             </span>
-            <div>
+            <div className="min-w-0">
               <Heading size={19}>Emergency Medical Card</Heading>
-              <div className="text-[12px]" style={{ color: COLORS.inkSoft }}>{patient.name}{patient.age ? ` · Age ${patient.age}` : ""}{patient.bloodGroup ? ` · Blood ${patient.bloodGroup}` : ""}</div>
+              <div className="text-[12px] truncate" style={{ color: COLORS.inkSoft }}>{patient.name}{patient.age ? ` · Age ${patient.age}` : ""}{patient.bloodGroup ? ` · Blood ${patient.bloodGroup}` : ""}</div>
             </div>
           </div>
-          <button onClick={onClose} aria-label="Close SOS modal" className="p-1.5 rounded-full hover:bg-black/5"><X size={18} /></button>
+          <button onClick={onClose} aria-label="Close SOS modal" className="p-1.5 rounded-full hover:bg-black/5 flex-shrink-0"><X size={18} /></button>
         </div>
 
         <div className="flex flex-wrap gap-2 mb-4">
-          <a href="tel:112" className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-white text-[13.5px] font-medium" style={{ background: COLORS.danger }}>
+          <a href="tel:112" className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-white text-[13.5px] font-medium" style={{ background: COLORS.danger }}>
             <PhoneCall size={14} /> Call 112
           </a>
-          <a href="tel:911" className="flex-1 inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-white text-[13.5px] font-medium" style={{ background: COLORS.coral }}>
+          <a href="tel:911" className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-full text-white text-[13.5px] font-medium" style={{ background: COLORS.coral }}>
             <PhoneCall size={14} /> Call 911
           </a>
         </div>
@@ -588,8 +597,8 @@ function EmergencySosModal({ patient, doctor, onClose }) {
         <div className="space-y-3 text-[13.5px]">
           <div className="p-3.5 rounded-[14px]" style={{ background: COLORS.surface2 }}>
             <div className="text-[11.5px] font-semibold uppercase tracking-wide mb-1" style={{ color: COLORS.inkSoft }}>Emergency Contact</div>
-            {contact.name ? (
-              <div className="flex items-center justify-between gap-2">
+            {contact ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span><strong>{contact.name}</strong>{contact.relation ? ` (${contact.relation})` : ""}</span>
                 {contact.phone && <a href={`tel:${contact.phone}`} className="font-medium underline" style={{ color: COLORS.primary }}>{contact.phone}</a>}
               </div>
@@ -645,18 +654,18 @@ export default function TodayDashboard({ data, patient, updatePatient, goTo }) {
     <div>
       {/* Page header */}
       <div
-        className="rounded-[20px] p-5 mb-5 flex items-start justify-between gap-4"
+        className="rounded-[20px] p-4 sm:p-5 mb-5 flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4"
         style={{
           background: "var(--color-card)",
           border: "1px solid var(--color-hair)",
           boxShadow: COLORS.cardShadow,
         }}
       >
-        <div>
-          <div className="text-[12.5px] font-medium tracking-wide uppercase" style={{ color: COLORS.inkFaint }}>
+        <div className="min-w-0">
+          <div className="text-[12px] sm:text-[12.5px] font-medium tracking-wide uppercase" style={{ color: COLORS.inkFaint }}>
             {fmtDateLong(todayISO())}
           </div>
-          <Heading size={26} className="mt-1 tracking-tight">
+          <Heading size={24} className="mt-1 tracking-tight">
             {greeting()}, {patient.name.split(" ")[0]}
           </Heading>
           <p className="text-[13.5px] mt-1.5" style={{ color: COLORS.inkSoft }}>{overview}</p>

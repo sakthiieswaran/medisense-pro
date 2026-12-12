@@ -98,45 +98,13 @@
   --color-chip-icon-bg: rgba(255, 255, 255, 0.08);
 }
 
-/* Respect the system preference automatically the first time the app runs,
-   before ThemeProvider's stored preference (if any) takes over. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --color-bg: #000000;
-    --color-card: #0D0D10;
-    --color-glass: rgba(13, 13, 16, 0.88);
-    --color-ink: #FFFFFF;
-    --color-ink-soft: #A1A1AA;
-    --color-ink-faint: #71717A;
-    --color-hair: rgba(255, 255, 255, 0.09);
-    --color-primary: #00D2B8;
-    --color-primary-dark: #5EEAD4;
-    --color-accent-soft: rgba(0, 210, 184, 0.12);
-    --color-accent-border: rgba(0, 210, 184, 0.28);
-    --color-accent: #00D2B8;
-    --color-accent-2-soft: rgba(0, 210, 184, 0.12);
-    --color-coral: #F87171;
-    --color-danger-soft: rgba(248, 113, 113, 0.14);
-    --color-amber: #FBBF24;
-    --color-warning-soft: rgba(251, 191, 36, 0.14);
-    --color-success: #34D399;
-    --color-success-soft: rgba(52, 211, 153, 0.14);
-    --color-cyan: #38BDF8;
-    --color-cyan-soft: rgba(56, 189, 248, 0.14);
-    --color-lavender: #C084FC;
-    --color-lavender-soft: rgba(192, 132, 252, 0.14);
-    --color-info: #38BDF8;
-    --color-info-soft: rgba(56, 189, 248, 0.14);
-    --color-surface-2: #18181C;
-    --color-card-shadow: 0 4px 20px rgba(0, 0, 0, 0.75), 0 1px 2px rgba(0, 0, 0, 0.5);
-    --color-card-shadow-hover: 0 8px 32px rgba(0, 0, 0, 0.9), 0 2px 4px rgba(0, 0, 0, 0.7);
-    --color-chip-icon-bg: rgba(255, 255, 255, 0.08);
-  }
-}
-
 * { box-sizing: border-box; }
 
-html, body, #root { height: 100%; margin: 0; }
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  overflow-x: clip;
+}
 
 /* Smooth, native-feeling scrolling everywhere, with momentum on iOS. */
 html {
@@ -160,9 +128,9 @@ body {
   transition: background-color 0.25s ease, color 0.25s ease;
 }
 
-/* Every element with a background/border/color transitions smoothly when
-   the theme flips, instead of hard-cutting between light and dark. */
-button, a, input, select, textarea, svg, [class*="rounded-"] {
+/* Interactive form & button controls transition smoothly on theme change
+   without overhead on chart SVGs or all rounded surfaces. */
+button, a, input, select, textarea {
   transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
 }
 
@@ -207,11 +175,6 @@ input, select, button, textarea { font-family: inherit; }
    in dark mode a translucent *white* reads correctly instead. */
 [data-theme="dark"] .hover\:bg-black\/5:hover {
   background-color: rgba(255, 255, 255, 0.08) !important;
-}
-@media (prefers-color-scheme: dark) {
-  html:not([data-theme="light"]) .hover\:bg-black\/5:hover {
-    background-color: rgba(255, 255, 255, 0.08) !important;
-  }
 }
 
 /* Respect reduced-motion preferences globally */

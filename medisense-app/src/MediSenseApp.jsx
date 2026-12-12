@@ -8,7 +8,8 @@ import {
 } from "./shared.jsx";
 import { buildSeedData } from "./data/seed.js";
 import {
-  whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, API_BASE,
+  whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, isConnected, API_BASE,
+  checkSessionValidity, touchSessionActivity, expireSession, subscribeAuthSync, initSessionMeta,
 } from "./apiStorage.js";
 import { startForegroundReminderLoop } from "./lib/pushNotifications.js";
 
@@ -52,21 +53,20 @@ function RouteFallback() {
    ========================================================================= */
 
 function useMediSenseData() {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() => buildSeedData());
+  const [loading, setLoading] = useState(false);
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const res = await window.storage.get(STORAGE_KEY, false);
-        setData(JSON.parse(res.value));
-      } catch {
-        const seed = buildSeedData();
-        try { await window.storage.set(STORAGE_KEY, JSON.stringify(seed), false); } catch {}
-        setData(seed);
-      }
+  const loadForActiveUser = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await window.storage.get(STORAGE_KEY, false);
+      setData(JSON.parse(res.value));
+    } catch {
+      const seed = buildSeedData();
+      setData(seed);
+    } finally {
       setLoading(false);
-    })();
+    }
   }, []);
 
   const persist = useCallback(async (next) => {
@@ -74,7 +74,7 @@ function useMediSenseData() {
     try { await window.storage.set(STORAGE_KEY, JSON.stringify(next), false); } catch {}
   }, []);
 
-  return { data, setData: persist, loading };
+  return { data, setData: persist, resetToSeed: () => setData(buildSeedData()), loadForActiveUser, loading };
 }
 
 function emptyPatient(name, customId = null, email = "") {
@@ -134,8 +134,8 @@ function HealthMetricRoute({ patient, updatePatient, navParams, clearParams }) {
 
 function DoctorDetailRoute({ data, setData, onBack }) {
   const { patientId } = useParams();
-  const target = data.patients.find((p) => p.id === patientId);
-  return <DoctorPatientDetail data={data} setData={setData} patient={target} onBack={onBack} />;
+  const target = (data.patients || []).find((p) => p.id === patientId || p.userId === patientId) || null;
+  return <DoctorPatientDetail data={data} setData={setData} patient={target} patientId={patientId} onBack={onBack} />;
 }
 
 /* -------------------------------- app shell -------------------------------- */
@@ -274,8 +274,15 @@ function AppShell({ data, setData, session, onLogout }) {
         <Sidebar role={role} user={{ ...session, name: (role === "patient" && patient?.name) ? patient.name : session.name }} activeId={activeId} onSelect={(id) => goTo(id)} onLogout={onLogout} onSearch={() => setSearchOpen(true)} />
 
         <div className="flex-1 min-w-0">
-          <div className="md:hidden flex items-center justify-between px-5 py-4 sticky top-0 z-10"
-            style={{ background: "var(--color-glass)", backdropFilter: "blur(20px) saturate(180%)", borderBottom: `1px solid ${COLORS.hair}` }}>
+          <div
+            className="md:hidden flex items-center justify-between px-4 sm:px-5 pb-3.5 sticky top-0 z-10"
+            style={{
+              background: "var(--color-glass)",
+              backdropFilter: "blur(20px) saturate(180%)",
+              borderBottom: `1px solid ${COLORS.hair}`,
+              paddingTop: "max(env(safe-area-inset-top), 14px)",
+            }}
+          >
             <div className="flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-[10px] flex items-center justify-center text-white font-bold" style={{ background: COLORS.primary }}>
                 <Pill size={16} color="white" />
@@ -297,7 +304,7 @@ function AppShell({ data, setData, session, onLogout }) {
             </div>
           </div>
 
-          <main id="main-content" className="p-4 sm:p-6 md:p-8 pb-28 md:pb-8 max-w-5xl mx-auto">
+          <main id="main-content" className="p-3.5 sm:p-6 md:p-7 lg:p-8 pb-[calc(env(safe-area-inset-bottom)+88px)] md:pb-8 max-w-6xl mx-auto">
             <ErrorBoundary onReset={() => goTo(role === "doctor" ? "patients" : role === "caregiver" ? "caregiver" : "today")}>
               <Suspense fallback={<RouteFallback />}>
                 <div key={location.pathname} style={{ animation: "fadeIn 0.18s ease-out" }}>
@@ -356,87 +363,203 @@ function AppShell({ data, setData, session, onLogout }) {
 /* ------------------------------------ root app ----------------------------------- */
 
 export default function MediSenseApp() {
-  const { data, setData, loading } = useMediSenseData();
+  const { data, setData, resetToSeed, loadForActiveUser, loading } = useMediSenseData();
   const [session, setSession] = useState(null);
+  const [sessionNotice, setSessionNotice] = useState("");
   const [authChecking, setAuthChecking] = useState(true);
   const navigate = useNavigate();
+  const initStartedRef = useRef(false);
 
-  // Verify existing server JWT or explicit dev offline demo session on startup
+  // Verify existing server JWT or explicit dev offline demo session on startup (once per boot)
   useEffect(() => {
-    (async () => {
-      try {
-        const token = getToken();
-        if (token) {
-          try {
-            const user = await whoAmI();
-            if (user) {
-              const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
-              const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
-              setSession({
-                loggedIn: true,
-                role: user.role,
-                name: user.name,
-                userId: user.id,
-                patientId: saved?.patientId,
-                offlineDemo: false,
-              });
+    const onAuthExpired = (ev) => {
+      const msg = ev?.detail?.message || "Your session has expired. Please sign in again.";
+      setSession(null);
+      resetToSeed();
+      setSessionNotice(msg);
+      toast(msg, "warning");
+      navigate("/");
+    };
+    window.addEventListener("medisense:auth-expired", onAuthExpired);
+
+    const unsubscribeSync = subscribeAuthSync((msg) => {
+      if (!msg?.type) return;
+      if (msg.type === "LOGOUT" || msg.type === "EXPIRED") {
+        setSession(null);
+        resetToSeed();
+        if (msg.type === "EXPIRED") {
+          setSessionNotice(msg.message || "Your session expired. Please sign in again.");
+        } else {
+          setSessionNotice("You were signed out in another tab.");
+        }
+        navigate("/");
+      } else if (msg.type === "LOGIN") {
+        const currentUserId = getCachedUser()?.id;
+        setSession((cur) => {
+          if (cur && cur.userId && msg.userId && cur.userId !== msg.userId) {
+            setSessionNotice("Session updated from another tab. Reloading account…");
+            window.location.reload();
+          } else if (cur && cur.userId && currentUserId && cur.userId !== currentUserId) {
+            return null;
+          }
+          return cur;
+        });
+      }
+    });
+
+    if (!initStartedRef.current) {
+      initStartedRef.current = true;
+      (async () => {
+        try {
+          const token = getToken();
+          if (token) {
+            const validity = checkSessionValidity();
+            if (!validity.valid) {
+              expireSession(validity.reason, validity.message);
               setAuthChecking(false);
               return;
             }
-          } catch {
-            // Token rejected or server offline
-            if (getToken()) {
-              const cached = getCachedUser();
-              if (cached) {
+            try {
+              const user = await whoAmI();
+              if (user) {
+                await loadForActiveUser();
                 const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
                 const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
                 setSession({
                   loggedIn: true,
-                  role: cached.role,
-                  name: cached.name,
-                  userId: cached.id,
+                  role: user.role,
+                  name: user.name,
+                  userId: user.id,
                   patientId: saved?.patientId,
-                  offlineDemo: false,
+                  offlineDemo: Boolean(user.offline),
                 });
+                touchSessionActivity();
                 setAuthChecking(false);
                 return;
               }
+            } catch {
+              const postValidity = checkSessionValidity();
+              if (postValidity.valid && getToken()) {
+                const cached = getCachedUser();
+                if (cached) {
+                  await loadForActiveUser();
+                  const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
+                  const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
+                  setSession({
+                    loggedIn: true,
+                    role: cached.role,
+                    name: cached.name,
+                    userId: cached.id,
+                    patientId: saved?.patientId,
+                    offlineDemo: Boolean(cached.offline),
+                  });
+                  setAuthChecking(false);
+                  return;
+                }
+              }
             }
           }
-        }
 
-        if (ALLOW_DEMO) {
-          const s = await window.storage.get(SESSION_KEY, false).catch(() => null);
-          const parsed = s ? JSON.parse(s.value) : null;
-          if (parsed?.loggedIn && parsed?.offlineDemo) {
-            setSession(parsed);
+          if (ALLOW_DEMO) {
+            const s = await window.storage.get(SESSION_KEY, false).catch(() => null);
+            const parsed = s ? JSON.parse(s.value) : null;
+            if (parsed?.loggedIn && parsed?.offlineDemo) {
+              const validity = checkSessionValidity();
+              if (validity.valid) {
+                await loadForActiveUser();
+                setSession(parsed);
+                touchSessionActivity();
+              } else {
+                setSessionNotice(validity.message);
+                try { await window.storage.delete(SESSION_KEY); } catch {}
+              }
+            }
           }
+        } finally {
+          setAuthChecking(false);
         }
-      } finally {
-        setAuthChecking(false);
-      }
-    })();
+      })();
+    }
+
+    return () => {
+      window.removeEventListener("medisense:auth-expired", onAuthExpired);
+      unsubscribeSync?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleAuthenticated = async (user, { isNewRegistration } = {}) => {
-    let workingData = data;
-    try {
-      const remote = await remoteGet(STORAGE_KEY);
-      if (remote?.value) {
-        workingData = JSON.parse(remote.value);
+  // Track user interaction & enforce 30-min inactivity + 12-hour absolute lifetime while logged in
+  useEffect(() => {
+    if (!session?.loggedIn) return undefined;
+
+    const recordActivity = () => {
+      const check = checkSessionValidity();
+      if (!check.valid) {
+        expireSession(check.reason, check.message);
+        return;
       }
-    } catch {
-      // No server state saved yet for this user
+      touchSessionActivity();
+    };
+
+    const verifyTimer = () => {
+      const check = checkSessionValidity();
+      if (!check.valid) {
+        expireSession(check.reason, check.message);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") verifyTimer();
+    };
+
+    const events = ["pointerdown", "keydown", "scroll", "touchstart"];
+    events.forEach((evt) => window.addEventListener(evt, recordActivity, { passive: true }));
+    window.addEventListener("focus", verifyTimer);
+    document.addEventListener("visibilitychange", onVisibility);
+    const interval = window.setInterval(verifyTimer, 15000);
+
+    return () => {
+      events.forEach((evt) => window.removeEventListener(evt, recordActivity));
+      window.removeEventListener("focus", verifyTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.clearInterval(interval);
+    };
+  }, [session?.loggedIn]);
+
+  const handleAuthenticated = async (user, { isNewRegistration } = {}) => {
+    setSessionNotice("");
+    let workingData = null;
+    if (isConnected()) {
+      try {
+        const remote = await remoteGet(STORAGE_KEY);
+        if (remote?.value) {
+          workingData = JSON.parse(remote.value);
+        }
+      } catch {
+        // No server state saved yet for this user
+      }
+    } else {
+      try {
+        const localRaw = await window.storage.get(STORAGE_KEY, false);
+        if (localRaw?.value) {
+          workingData = JSON.parse(localRaw.value);
+        }
+      } catch {}
     }
 
     let resolvedPatientId;
+    const isAlexDemo = ALLOW_DEMO && user.email?.toLowerCase() === "alex@medisense.demo";
     if (user.role === "patient") {
-      const isAlexDemo = ALLOW_DEMO && user.email?.toLowerCase() === "alex@medisense.demo";
       if (!workingData || (isNewRegistration && !isAlexDemo)) {
         const seed = buildSeedData();
-        const fresh = emptyPatient(user.name, user.id, user.email);
-        workingData = { ...seed, patients: [fresh] };
-        resolvedPatientId = fresh.id;
+        if (isAlexDemo && !workingData) {
+          workingData = seed;
+          resolvedPatientId = seed.patients[0].id;
+        } else {
+          const fresh = emptyPatient(user.name, user.id, user.email);
+          workingData = { ...seed, patients: [fresh] };
+          resolvedPatientId = fresh.id;
+        }
       } else {
         const matched = workingData.patients?.find((p) => p.id === user.id || p.email?.toLowerCase() === user.email?.toLowerCase());
         if (matched) {
@@ -445,13 +568,29 @@ export default function MediSenseApp() {
           resolvedPatientId = workingData.patients[0].id;
         } else {
           const fresh = emptyPatient(user.name, user.id, user.email);
-          workingData = { ...workingData, patients: [fresh, ...(workingData.patients || [])] };
+          workingData = { ...workingData, patients: [fresh] };
           resolvedPatientId = fresh.id;
         }
       }
       await setData(workingData);
-      try { await remoteSet(STORAGE_KEY, JSON.stringify(workingData)); } catch {}
-    } else if (workingData !== data && workingData) {
+      if (isConnected()) {
+        try { await remoteSet(STORAGE_KEY, JSON.stringify(workingData)); } catch {}
+      }
+    } else {
+      if (!workingData) {
+        workingData = buildSeedData();
+      }
+      if (user.role === "doctor" && workingData.doctor) {
+        workingData = {
+          ...workingData,
+          doctor: {
+            ...workingData.doctor,
+            id: user.id,
+            name: user.name || workingData.doctor.name,
+            email: user.email || workingData.doctor.email,
+          },
+        };
+      }
       await setData(workingData);
     }
 
@@ -461,7 +600,7 @@ export default function MediSenseApp() {
       name: user.name,
       userId: user.id,
       patientId: resolvedPatientId,
-      offlineDemo: false,
+      offlineDemo: Boolean(user.offline),
     };
     setSession(sess);
     try { await window.storage.set(SESSION_KEY, JSON.stringify(sess), false); } catch {}
@@ -471,19 +610,34 @@ export default function MediSenseApp() {
 
   const handleOfflineDemo = async (role) => {
     if (!ALLOW_DEMO) return;
-    const sess = role === "patient"
-      ? { loggedIn: true, role: "patient", patientId: data.patients[0].id, offlineDemo: true }
-      : { loggedIn: true, role: "doctor", offlineDemo: true };
+    setSessionNotice("");
+    const demoData = buildSeedData();
+    await setData(demoData);
+    const sess =
+      role === "patient"
+        ? { loggedIn: true, role: "patient", name: demoData.patients[0].name, userId: "p1", patientId: demoData.patients[0].id, offlineDemo: true }
+        : role === "caregiver"
+          ? { loggedIn: true, role: "caregiver", name: "Priya Johnson", userId: "c1", offlineDemo: true }
+          : { loggedIn: true, role: "doctor", name: demoData.doctor.name, userId: "d1", offlineDemo: true };
+    initSessionMeta({ id: sess.userId });
     setSession(sess);
     try { await window.storage.set(SESSION_KEY, JSON.stringify(sess), false); } catch {}
-    navigate(role === "doctor" ? "/doctor" : "/");
-    toast(role === "doctor" ? `Offline demo: ${data.doctor.name}` : "Offline patient demo enabled");
+    navigate(role === "doctor" ? "/doctor" : role === "caregiver" ? "/caregiver" : "/");
+    toast(
+      role === "doctor"
+        ? `Offline demo: ${demoData.doctor.name}`
+        : role === "caregiver"
+          ? "Offline caregiver demo enabled"
+          : "Offline patient demo enabled"
+    );
   };
 
   const handleLogout = async () => {
+    setSessionNotice("");
+    try { await window.storage.delete(SESSION_KEY); } catch {}
     await apiLogout();
     setSession(null);
-    try { await window.storage.set(SESSION_KEY, JSON.stringify(null), false); } catch {}
+    resetToSeed();
     navigate("/");
   };
 
@@ -508,7 +662,11 @@ export default function MediSenseApp() {
       <div className="medisense-scroll-root" style={{ height: "100vh", overflow: "auto", background: COLORS.bg }}>
         <ToastHost />
         {!session?.loggedIn ? (
-          <LoginPage onAuthenticated={handleAuthenticated} onOfflineDemo={ALLOW_DEMO ? handleOfflineDemo : undefined} />
+          <LoginPage
+            onAuthenticated={handleAuthenticated}
+            onOfflineDemo={ALLOW_DEMO ? handleOfflineDemo : undefined}
+            sessionNotice={sessionNotice}
+          />
         ) : (
           <AppShell data={data} setData={setData} session={session} onLogout={handleLogout} />
         )}

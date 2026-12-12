@@ -63,7 +63,13 @@ export const uid = () =>
   typeof globalThis !== "undefined" && globalThis.crypto && typeof globalThis.crypto.randomUUID === "function"
     ? globalThis.crypto.randomUUID()
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-export const todayISO = () => new Date().toISOString().slice(0, 10);
+export function toLocalISODate(dateObj = new Date()) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, "0");
+  const d = String(dateObj.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+export const todayISO = () => toLocalISODate(new Date());
 export const fmtDate = (d) =>
   new Date(d + "T00:00:00").toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
 export const fmtDateLong = (d) =>
@@ -75,9 +81,10 @@ export const to12h = (t) => {
   return `${hh}:${String(m).padStart(2, "0")} ${ampm}`;
 };
 export const addDays = (iso, n) => {
-  const d = new Date(iso + "T00:00:00");
-  d.setDate(d.getDate() + n);
-  return d.toISOString().slice(0, 10);
+  const [y, m, d] = String(iso).split("-").map(Number);
+  const dt = new Date(y, (m || 1) - 1, d || 1);
+  dt.setDate(dt.getDate() + n);
+  return toLocalISODate(dt);
 };
 export const dayOfWeek = (iso) => new Date(iso + "T00:00:00").toLocaleDateString("en-US", { weekday: "short" });
 export const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -118,24 +125,42 @@ export function computeRefillInfo(med) {
 export const ThemeContext = createContext({ theme: "light", toggleTheme: () => {} });
 export const useTheme = () => useContext(ThemeContext);
 
+export function readInitialTheme(storage = typeof localStorage !== "undefined" ? localStorage : null) {
+  if (!storage) return "light";
+  try {
+    const direct = storage.getItem("medisense_theme_v1");
+    if (direct === "dark" || direct === "light") return direct;
+    // Check legacy or user-scoped storage keys for saved explicit preference
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (k && k.endsWith(THEME_KEY)) {
+        const raw = storage.getItem(k);
+        const parsed = raw && (raw.startsWith('"') ? JSON.parse(raw) : raw);
+        if (parsed === "dark" || parsed === "light") return parsed;
+      }
+    }
+  } catch {}
+  return "light";
+}
+
 export function ThemeProvider({ children }) {
-  const [theme, setTheme] = useState("light");
+  const [theme, setTheme] = useState(() => readInitialTheme());
   const [textSize, setTextSizeState] = useState("normal");
   const [contrast, setContrastState] = useState("normal");
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
     (async () => {
-      let initial = null;
       try {
         const res = await window.storage.get(THEME_KEY, false);
         const stored = JSON.parse(res.value);
-        if (stored === "dark" || stored === "light") initial = stored;
-      } catch {}
-      if (!initial && typeof window !== "undefined" && window.matchMedia) {
-        initial = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        if (stored === "dark" || stored === "light") {
+          setTheme(stored);
+          try { localStorage.setItem("medisense_theme_v1", stored); } catch {}
+        }
+      } catch {
+        // Always default to light theme when no explicit saved preference exists
       }
-      setTheme(initial || "light");
       try {
         const t = await window.storage.get(TEXTSIZE_KEY, false);
         const v = JSON.parse(t.value);
@@ -151,7 +176,14 @@ export function ThemeProvider({ children }) {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", theme);
+    }
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem("medisense_theme_v1", theme);
+      }
+    } catch {}
   }, [theme]);
   useEffect(() => {
     if (textSize === "normal") document.documentElement.removeAttribute("data-textsize");
@@ -165,7 +197,8 @@ export function ThemeProvider({ children }) {
   const toggleTheme = useCallback(() => {
     setTheme((prev) => {
       const next = prev === "dark" ? "light" : "dark";
-      window.storage.set(THEME_KEY, JSON.stringify(next), false).catch(() => {});
+      try { localStorage.setItem("medisense_theme_v1", next); } catch {}
+      window.storage?.set?.(THEME_KEY, JSON.stringify(next), false).catch(() => {});
       return next;
     });
   }, []);
@@ -246,7 +279,7 @@ export function ToastHost() {
   const toasts = useToastFeed();
   const shouldReduceMotion = useReducedMotion();
   return (
-    <div aria-live="polite" className="fixed top-4 right-4 z-[100] flex flex-col gap-2 max-w-[90vw] w-[320px] pointer-events-none">
+    <div aria-live="polite" className="fixed top-3 right-3 sm:top-4 sm:right-4 z-[100] flex flex-col gap-2 max-w-[calc(100vw-24px)] w-[320px] pointer-events-none">
       <AnimatePresence>
         {toasts.map((t) => (
           <motion.div key={t.id} role="status"
@@ -378,10 +411,10 @@ export function Heading({ children, size = 24, className = "" }) {
 
 export function PageHeader({ title, subtitle, action }) {
   return (
-    <div className="flex items-start justify-between mb-6 gap-4">
-      <div>
-        <h1 className="font-bold text-[24px] tracking-tight" style={{ color: COLORS.ink, letterSpacing: "-0.02em" }}>{title}</h1>
-        {subtitle && <p className="text-[14px] mt-0.5" style={{ color: COLORS.inkSoft }}>{subtitle}</p>}
+    <div className="flex flex-wrap items-start justify-between mb-6 gap-3 sm:gap-4">
+      <div className="min-w-0">
+        <h1 className="font-bold text-[22px] sm:text-[24px] tracking-tight break-words" style={{ color: COLORS.ink, letterSpacing: "-0.02em" }}>{title}</h1>
+        {subtitle && <p className="text-[13.5px] sm:text-[14px] mt-0.5" style={{ color: COLORS.inkSoft }}>{subtitle}</p>}
       </div>
       {action && <div className="flex-shrink-0">{action}</div>}
     </div>
@@ -446,11 +479,16 @@ export function StatTile({ label, value, accent }) {
   );
 }
 
-export function RingProgress({ pct, size = 128, stroke = 12, color, label, sublabel }) {
+export function RingProgress({ pct, value, max, size = 128, stroke = 12, color, label, sublabel }) {
   const shouldReduceMotion = useReducedMotion();
+  const resolvedPct = Number.isFinite(pct)
+    ? pct
+    : Number.isFinite(value) && Number.isFinite(max) && max > 0
+      ? (value / max) * 100
+      : 0;
   const r = (size - stroke) / 2;
   const c = 2 * Math.PI * r;
-  const clamped = clamp(pct, 0, 100);
+  const clamped = clamp(resolvedPct, 0, 100);
   const offset = c - (clamped / 100) * c;
   return (
     <div className="relative flex-shrink-0" style={{ width: size, height: size }}>
@@ -464,23 +502,27 @@ export function RingProgress({ pct, size = 128, stroke = 12, color, label, subla
           transition={{ duration: 0.9, ease: [0.16, 1, 0.3, 1] }}
         />
       </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center px-3 text-center">
-        <div className="text-[26px] font-semibold tabular-nums" style={{ color: COLORS.ink, letterSpacing: "-0.02em", lineHeight: 1.05 }}>{label}</div>
-        {sublabel && <div className="text-[11px] font-medium mt-1" style={{ color: COLORS.inkSoft }}>{sublabel}</div>}
-      </div>
+      {(label !== undefined && label !== null || sublabel) && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center px-3 text-center">
+          {label !== undefined && label !== null && (
+            <div className="text-[26px] font-semibold tabular-nums" style={{ color: COLORS.ink, letterSpacing: "-0.02em", lineHeight: 1.05 }}>{label}</div>
+          )}
+          {sublabel && <div className="text-[11px] font-medium mt-1" style={{ color: COLORS.inkSoft }}>{sublabel}</div>}
+        </div>
+      )}
     </div>
   );
 }
 
 export function StatChip({ icon: Icon, label, value, tint, fg }) {
   return (
-    <div className="flex items-center gap-2.5 pl-2.5 pr-4 py-2.5 rounded-[16px] min-w-[148px]" style={{ background: tint }}>
+    <div className="flex items-center gap-2.5 px-3 py-2.5 rounded-[16px] min-w-0 w-full" style={{ background: tint }}>
       <div className="w-7 h-7 rounded-full flex items-center justify-center flex-shrink-0" style={{ background: "var(--color-chip-icon-bg)" }}>
         <Icon size={14} color={fg} strokeWidth={2.25} />
       </div>
-      <div className="min-w-0">
+      <div className="min-w-0 flex-1">
         <div className="text-[11px] font-medium truncate" style={{ color: fg, opacity: 0.82 }}>{label}</div>
-        <div className="text-[15px] font-semibold tabular-nums" style={{ color: fg }}>{value}</div>
+        <div className="text-[14px] sm:text-[15px] font-semibold tabular-nums truncate" style={{ color: fg }}>{value}</div>
       </div>
     </div>
   );
@@ -510,14 +552,14 @@ export function PinnedCardHeader({ icon: Icon, label, tint, fg, meta }) {
 
 export function TripleStat({ items }) {
   return (
-    <div className="flex items-center gap-5 flex-wrap">
+    <div className="flex items-center gap-3.5 sm:gap-5 flex-wrap">
       {items.map((it, i) => (
         <React.Fragment key={it.label}>
-          {i > 0 && <div className="w-px h-8 flex-shrink-0" style={{ background: COLORS.hair }} />}
-          <div>
-            <div className="text-[12.5px] font-semibold" style={{ color: it.color }}>{it.label}</div>
-            <div className="text-[19px] font-bold mt-0.5" style={{ color: COLORS.ink }}>
-              {it.value} <span className="text-[13px] font-medium" style={{ color: COLORS.inkSoft }}>{it.unit}</span>
+          {i > 0 && <div className="hidden sm:block w-px h-8 flex-shrink-0" style={{ background: COLORS.hair }} />}
+          <div className="min-w-[88px]">
+            <div className="text-[12px] sm:text-[12.5px] font-semibold" style={{ color: it.color }}>{it.label}</div>
+            <div className="text-[17px] sm:text-[19px] font-bold mt-0.5 tabular-nums" style={{ color: COLORS.ink }}>
+              {it.value} <span className="text-[12.5px] sm:text-[13px] font-medium" style={{ color: COLORS.inkSoft }}>{it.unit}</span>
             </div>
           </div>
         </React.Fragment>

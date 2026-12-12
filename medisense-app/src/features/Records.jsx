@@ -412,19 +412,17 @@ function Documents({ patient, updatePatient }) {
         if (!active || !Array.isArray(res.documents)) return;
         const serverDocs = res.documents.map((d) => ({
           id: d.id,
-          name: d.originalName || "Document",
+          name: d.originalName || d.original_name || "Document",
           category: d.category || "Other",
-          mimeType: d.mimeType,
-          sizeKb: Math.max(1, Math.round((d.sizeBytes || 0) / 1024)),
-          date: (d.createdAt || todayISO()).slice(0, 10),
+          mimeType: d.mimeType || d.mime_type,
+          sizeKb: Math.max(1, Math.round(((d.sizeBytes ?? d.size_bytes) || 0) / 1024)),
+          date: (d.createdAt || d.created_at || todayISO()).slice(0, 10),
           remote: true,
         }));
-        if (serverDocs.length > 0) {
-          updatePatient(patient.id, (p) => {
-            const localOnly = (p.records?.documents || []).filter((x) => !x.remote && !serverDocs.some((s) => s.id === x.id));
-            return { ...p, records: { ...p.records, documents: [...serverDocs, ...localOnly] } };
-          });
-        }
+        updatePatient(patient.id, (p) => {
+          const localOnly = (p.records?.documents || []).filter((x) => !x.remote && !serverDocs.some((s) => s.id === x.id));
+          return { ...p, records: { ...p.records, documents: [...serverDocs, ...localOnly] } };
+        });
       })
       .catch(() => {});
     return () => { active = false; };
@@ -495,7 +493,7 @@ function Documents({ patient, updatePatient }) {
     }
     const local = await getLocalDocBlob(doc.id);
     if (!local) throw new Error("Document binary not found locally. Upload the file to view contents.");
-    return local.blob;
+    return local instanceof Blob ? local : (local.blob || local);
   };
 
   const openPreview = async (doc) => {
@@ -622,16 +620,16 @@ function Documents({ patient, updatePatient }) {
       )}
 
       {preview && (
-        <div role="dialog" aria-modal="true" aria-label={`Preview ${preview.doc.name}`} className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.55)" }}>
-          <Card className="w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-3 border-b" style={{ borderColor: COLORS.hair }}>
-              <div className="font-semibold text-[14.5px] truncate">{preview.doc.name}</div>
-              <div className="flex items-center gap-2">
-                <button onClick={() => downloadDoc(preview.doc)} className="text-[12.5px] font-medium px-3 py-1.5 rounded-full border" style={{ borderColor: COLORS.hair }}>Download</button>
+        <div role="dialog" aria-modal="true" aria-label={`Preview ${preview.doc.name}`} className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4" style={{ background: "rgba(0,0,0,0.55)" }}>
+          <Card className="w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3 border-b" style={{ borderColor: COLORS.hair }}>
+              <div className="font-semibold text-[14px] sm:text-[14.5px] truncate">{preview.doc.name}</div>
+              <div className="flex items-center gap-2 flex-shrink-0">
+                <button onClick={() => downloadDoc(preview.doc)} className="text-[12px] sm:text-[12.5px] font-medium px-3 py-1.5 rounded-full border" style={{ borderColor: COLORS.hair }}>Download</button>
                 <button onClick={() => setPreview(null)} aria-label="Close preview" className="p-1.5 rounded-full hover:bg-black/5"><X size={16} /></button>
               </div>
             </div>
-            <div className="flex-1 overflow-auto p-4 flex items-center justify-center bg-black/5 min-h-[420px]">
+            <div className="flex-1 overflow-auto p-3 sm:p-4 flex items-center justify-center bg-black/5 min-h-[260px] sm:min-h-[420px]">
               {preview.mimeType === "application/pdf" ? (
                 <iframe title={preview.doc.name} src={preview.url} className="w-full h-[65vh] rounded-[12px] border-0 bg-white" />
               ) : (

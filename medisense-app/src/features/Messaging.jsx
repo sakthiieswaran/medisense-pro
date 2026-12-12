@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Send, MessageCircle } from "lucide-react";
-import { COLORS, Card, EmptyState, uid, todayISO, to12h } from "../shared.jsx";
-import { fetchMessages, sendChatMessage, isConnected } from "../apiStorage.js";
+import { COLORS, Card, EmptyState, uid, todayISO, to12h, toast } from "../shared.jsx";
+import { fetchMessages, sendChatMessage, markMessagesRead, isConnected } from "../apiStorage.js";
 
 /* =========================================================================
    Secure messaging — a single thread per patient, shared between the
@@ -32,26 +32,31 @@ export function MessageThread({ patient, updatePatient, viewerSender, otherName,
     if (isConnected() && targetId) {
       fetchMessages(targetId)
         .then((res) => {
-          if (res?.messages?.length) {
+          if (res?.messages) {
             updatePatient(patient.id, (p) => {
-              const existingIds = new Set((p.messages || []).map((m) => m.id));
-              const merged = [...(p.messages || [])];
-              for (const sm of res.messages) {
-                if (!existingIds.has(sm.id)) merged.push(sm);
-              }
-              return { ...p, messages: merged };
+              const serverById = new Map(res.messages.map((m) => [m.id, m]));
+              const localOnly = (p.messages || []).filter((m) => !serverById.has(m.id) && m.localOnly);
+              return { ...p, messages: [...res.messages, ...localOnly] };
             });
           }
         })
         .catch(() => {});
     }
-  }, [patient.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [patient.id, patient.patientUserId]);
 
   // Mark the other party's messages read as soon as this thread is open.
   useEffect(() => {
     const hasUnread = messages.some((m) => m.sender !== viewerSender && !m.read);
     if (hasUnread) {
-      updatePatient(patient.id, (p) => ({ ...p, messages: p.messages.map((m) => (m.sender !== viewerSender ? { ...m, read: true } : m)) }));
+      const targetId = patient.patientUserId || patient.id;
+      if (isConnected() && targetId) {
+        markMessagesRead(targetId).catch(() => {});
+      }
+      updatePatient(patient.id, (p) => ({
+        ...p,
+        messages: (p.messages || []).map((m) => (m.sender !== viewerSender ? { ...m, read: true } : m)),
+      }));
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [patient.id, messages.length]);
@@ -60,14 +65,28 @@ export function MessageThread({ patient, updatePatient, viewerSender, otherName,
     if (!text.trim()) return;
     const trimmed = text.trim();
     const now = new Date();
-    const msg = { id: uid(), sender: viewerSender, text: trimmed, date: todayISO(), time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`, read: false };
-    
     const targetId = patient.patientUserId || patient.id;
+    let savedMsg = {
+      id: uid(),
+      sender: viewerSender,
+      text: trimmed,
+      date: todayISO(),
+      time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
+      read: false,
+      localOnly: !isConnected(),
+    };
+
     if (isConnected() && targetId) {
-      sendChatMessage(targetId, trimmed).catch(() => {});
+      try {
+        const res = await sendChatMessage(targetId, trimmed);
+        if (res?.message) savedMsg = res.message;
+      } catch (err) {
+        toast(err.message || "Failed to send message", "warning");
+        return;
+      }
     }
 
-    await updatePatient(patient.id, (p) => ({ ...p, messages: [...(p.messages || []), msg] }));
+    await updatePatient(patient.id, (p) => ({ ...p, messages: [...(p.messages || []), savedMsg] }));
     setText("");
   };
 

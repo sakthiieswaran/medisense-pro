@@ -36,6 +36,140 @@ export const IS_API_CONFIGURED = Boolean(API_BASE);
 const TOKEN_KEY = "medisense_auth_token";
 const USER_KEY = "medisense_auth_user";
 const LOCAL_ACCOUNTS_KEY = "medisense_local_accounts";
+const SESSION_META_KEY = "medisense_session_meta";
+const AUTH_CHANNEL_NAME = "medisense_auth_sync";
+
+export const DEFAULT_IDLE_TIMEOUT_MS =
+  Math.max(1, Number(import.meta.env?.VITE_SESSION_IDLE_MINUTES || 30)) * 60 * 1000;
+export const DEFAULT_ABSOLUTE_LIFETIME_MS =
+  Math.max(0.1, Number(import.meta.env?.VITE_SESSION_ABSOLUTE_HOURS || 12)) * 60 * 60 * 1000;
+
+let authChannel = null;
+function getAuthChannel() {
+  if (typeof BroadcastChannel === "undefined") return null;
+  if (!authChannel) {
+    try { authChannel = new BroadcastChannel(AUTH_CHANNEL_NAME); } catch {}
+  }
+  return authChannel;
+}
+
+export function broadcastAuthEvent(type, detail = {}) {
+  try {
+    getAuthChannel()?.postMessage({ type, ...detail, ts: Date.now() });
+  } catch {}
+}
+
+export function subscribeAuthSync(callback) {
+  const ch = getAuthChannel();
+  const onMsg = (ev) => callback?.(ev?.data);
+  if (ch) ch.addEventListener("message", onMsg);
+  const onStorage = (ev) => {
+    if (ev.key === TOKEN_KEY && !ev.newValue) {
+      callback?.({ type: "LOGOUT" });
+    } else if (ev.key === TOKEN_KEY && ev.newValue && ev.newValue !== ev.oldValue) {
+      callback?.({ type: "LOGIN" });
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", onStorage);
+  }
+  return () => {
+    if (ch) ch.removeEventListener("message", onMsg);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("storage", onStorage);
+    }
+  };
+}
+
+export function getSessionMeta() {
+  try {
+    return JSON.parse(localStorage.getItem(SESSION_META_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionMeta(meta) {
+  try {
+    if (meta) localStorage.setItem(SESSION_META_KEY, JSON.stringify(meta));
+    else localStorage.removeItem(SESSION_META_KEY);
+  } catch {}
+}
+
+export function initSessionMeta(user, policy = null, now = Date.now()) {
+  const idleTimeoutMs = Number(policy?.idleTimeoutMs || DEFAULT_IDLE_TIMEOUT_MS);
+  const absoluteLifetimeMs = Number(policy?.absoluteLifetimeMs || DEFAULT_ABSOLUTE_LIFETIME_MS);
+  const expiresAt = policy?.absoluteExpiresAt ? Number(policy.absoluteExpiresAt) : now + absoluteLifetimeMs;
+  const meta = {
+    userId: user?.id || null,
+    loginAt: now,
+    lastActivityAt: now,
+    expiresAt,
+    idleTimeoutMs,
+    absoluteLifetimeMs,
+  };
+  saveSessionMeta(meta);
+  return meta;
+}
+
+let lastTouchWriteAt = 0;
+export function touchSessionActivity(now = Date.now(), { force = false } = {}) {
+  const meta = getSessionMeta();
+  if (!meta) return null;
+  if (!force && now - lastTouchWriteAt < 5000 && now - Number(meta.lastActivityAt || 0) < 5000) {
+    return meta;
+  }
+  lastTouchWriteAt = now;
+  const updated = { ...meta, lastActivityAt: now };
+  saveSessionMeta(updated);
+  return updated;
+}
+
+export function checkSessionValidity(now = Date.now()) {
+  const meta = getSessionMeta();
+  if (!meta) {
+    return { valid: true, meta: null };
+  }
+  if (meta.expiresAt && now > Number(meta.expiresAt)) {
+    return {
+      valid: false,
+      reason: "absolute",
+      message: "Your 12-hour session has expired. Please sign in again.",
+    };
+  }
+  const idleLimit = Number(meta.idleTimeoutMs || DEFAULT_IDLE_TIMEOUT_MS);
+  if (meta.lastActivityAt && now - Number(meta.lastActivityAt) > idleLimit) {
+    return {
+      valid: false,
+      reason: "idle",
+      message: "Your session expired due to 30 minutes of inactivity. Please sign in again.",
+    };
+  }
+  return { valid: true, meta };
+}
+
+export function clearScopedUserStorage(userId = null) {
+  try {
+    const targetPrefix = userId ? `medisense_storage:${userId}:` : null;
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (targetPrefix && k.startsWith(targetPrefix)) {
+        toRemove.push(k);
+      } else if (k === "medisense_storage:anon:medisense_state_v2" || k === "medisense_storage:anon:medisense_session_v2") {
+        toRemove.push(k);
+      } else if (userId && k.startsWith("medisense_storage:") && k.endsWith(":medisense_session_v2")) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+  } catch {}
+}
+
+function isStandaloneMode() {
+  return globalThis.__MEDISENSE_STANDALONE_TEST__ === true || !API_BASE;
+}
 
 function getLocalAccounts() {
   try {
@@ -49,6 +183,114 @@ function saveLocalAccounts(accs) {
   try {
     localStorage.setItem(LOCAL_ACCOUNTS_KEY, JSON.stringify(accs));
   } catch {}
+}
+
+function randomHex(bytes = 16) {
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    const arr = new Uint8Array(bytes);
+    globalThis.crypto.getRandomValues(arr);
+    return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  let out = "";
+  while (out.length < bytes * 2) {
+    out += Math.floor(Math.random() * 256).toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function hashLocalPassword(password, existingSalt) {
+  const salt = existingSalt || randomHex(16);
+  const input = `${salt}:${String(password || "")}`;
+  if (globalThis.crypto?.subtle) {
+    const bytes = new TextEncoder().encode(input);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    return `sha256$${salt}$${hex}`;
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `fnv$${salt}$${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
+
+async function verifyLocalPassword(storedEntry, candidatePassword) {
+  if (!storedEntry || typeof candidatePassword !== "string" || !candidatePassword) return false;
+  if (storedEntry.passwordHash) {
+    const parts = String(storedEntry.passwordHash).split("$");
+    if (parts.length !== 3) return false;
+    const expected = await hashLocalPassword(candidatePassword, parts[1]);
+    return expected === storedEntry.passwordHash;
+  }
+  if (storedEntry.password) {
+    return storedEntry.password === candidatePassword;
+  }
+  return false;
+}
+
+function sanitizeLocalUser(entry) {
+  if (!entry) return null;
+  const { password, passwordHash, ...safe } = entry;
+  return safe;
+}
+
+export function normalizeDocumentMeta(doc) {
+  if (!doc) return null;
+  const name = doc.originalName || doc.original_name || doc.fileName || "Document";
+  const mime = doc.mimeType || doc.mime_type || "application/octet-stream";
+  const size = doc.sizeBytes ?? doc.size_bytes ?? 0;
+  const created = doc.createdAt || doc.created_at || new Date().toISOString();
+  return {
+    ...doc,
+    originalName: name,
+    original_name: name,
+    mimeType: mime,
+    mime_type: mime,
+    sizeBytes: size,
+    size_bytes: size,
+    createdAt: created,
+    created_at: created,
+  };
+}
+
+function clearAuthCredentials({ clearPhiCache = true, userId = null } = {}) {
+  const prevUser = userId || getCachedUser()?.id || null;
+  setToken(null);
+  setCachedUser(null);
+  saveSessionMeta(null);
+  if (clearPhiCache) {
+    clearScopedUserStorage(prevUser);
+  }
+}
+
+export function expireSession(reason = "expired", message = "Your session has expired. Please sign in again.") {
+  const uid = getCachedUser()?.id || null;
+  clearAuthCredentials({ clearPhiCache: !isStandaloneMode(), userId: uid });
+  broadcastAuthEvent("EXPIRED", { reason, message, userId: uid });
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("medisense:auth-expired", { detail: { reason, message } }));
+  }
+}
+
+function handleAuthExpired(status, message) {
+  const msg = String(message || "").toLowerCase();
+  if (
+    status === 401 ||
+    msg.includes("unauthorized") ||
+    msg.includes("invalid or expired") ||
+    msg.includes("logged out") ||
+    msg.includes("session invalidated") ||
+    msg.includes("session expired") ||
+    msg.includes("inactivity")
+  ) {
+    const reason = msg.includes("inactivity") ? "idle" : "expired";
+    expireSession(reason, message || "Your session has expired. Please sign in again.");
+    return true;
+  }
+  return false;
 }
 
 export function getToken() {
@@ -144,15 +386,7 @@ async function authFetch(path, options = {}) {
       headers: { Authorization: `Bearer ${token}`, ...(options.headers || {}) },
     });
   } catch (e) {
-    if (
-      e.status === 401 ||
-      String(e.message).toLowerCase().includes("unauthorized") ||
-      String(e.message).toLowerCase().includes("invalid or expired") ||
-      String(e.message).toLowerCase().includes("logged out")
-    ) {
-      setToken(null);
-      setCachedUser(null);
-    }
+    handleAuthExpired(e.status, e.message);
     throw e;
   }
 }
@@ -174,12 +408,24 @@ export async function checkServerHealth() {
 /* ----------------------------------- auth ---------------------------------- */
 
 export async function register(name, email, password, opts = {}) {
-  if (!API_BASE) {
+  if (isStandaloneMode()) {
     const emailLower = (email || "").toLowerCase().trim();
-    const id = "usr_" + Math.random().toString(36).slice(2, 10);
+    const cleanName = String(name || "").trim();
+    if (cleanName.length < 2) throw new Error("Name must be at least 2 characters.");
+    if (!emailLower || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower)) {
+      throw new Error("A valid email address is required.");
+    }
+    if (typeof password !== "string" || password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+      throw new Error("Password must be at least 8 characters and include a letter and a number.");
+    }
+    const accounts = getLocalAccounts();
+    if (accounts[emailLower]) {
+      throw new Error("An account with that email already exists.");
+    }
+    const id = "usr_" + randomHex(6);
     const user = {
       id,
-      name: name.trim(),
+      name: cleanName,
       email: emailLower,
       role: opts.role || "patient",
       consentPrivacy: opts.consentPrivacy ?? true,
@@ -187,11 +433,13 @@ export async function register(name, email, password, opts = {}) {
       createdAt: new Date().toISOString(),
       offline: true,
     };
-    const accounts = getLocalAccounts();
-    accounts[emailLower] = { ...user, password };
+    const passwordHash = await hashLocalPassword(password);
+    accounts[emailLower] = { ...user, passwordHash };
     saveLocalAccounts(accounts);
     setToken("local_token_" + id);
     setCachedUser(user);
+    initSessionMeta(user);
+    broadcastAuthEvent("LOGIN", { userId: user.id });
     return user;
   }
 
@@ -209,59 +457,67 @@ export async function register(name, email, password, opts = {}) {
   });
   setToken(body.token);
   setCachedUser(body.user);
+  initSessionMeta(body.user, body.sessionPolicy);
+  broadcastAuthEvent("LOGIN", { userId: body.user?.id });
   return body.user;
 }
 
 export async function login(email, password, expectedRole) {
-  if (!API_BASE) {
+  if (isStandaloneMode()) {
     const emailLower = (email || "").toLowerCase().trim();
-
-    // 1. Built-in demo accounts
-    if (emailLower === "alex@medisense.demo" || emailLower === "patient@medisense.demo") {
-      const user = { id: "p1", name: "Alex Mercer", email: emailLower, role: "patient", offline: true };
-      setToken("local_token_p1");
-      setCachedUser(user);
-      return user;
-    }
-    if (emailLower === "priya.caregiver@medisense.demo" || emailLower === "caregiver@medisense.demo") {
-      const user = { id: "c1", name: "Priya Sharma", email: emailLower, role: "caregiver", offline: true };
-      setToken("local_token_c1");
-      setCachedUser(user);
-      return user;
-    }
-    if (emailLower === "dr.chen@medisense.demo" || emailLower === "doctor@medisense.demo") {
-      const user = { id: "d1", name: "Dr. Sarah Chen, MD", email: emailLower, role: "doctor", offline: true };
-      setToken("local_token_d1");
-      setCachedUser(user);
-      return user;
+    if (!emailLower || !password) {
+      throw new Error("Email and password are required.");
     }
 
-    // 2. Check accounts registered on this device
+    const demoAccounts = {
+      "alex@medisense.demo": { id: "p1", name: "Alex Johnson", email: emailLower, role: "patient", offline: true },
+      "patient@medisense.demo": { id: "p1", name: "Alex Johnson", email: emailLower, role: "patient", offline: true },
+      "priya.caregiver@medisense.demo": { id: "c1", name: "Priya Johnson", email: emailLower, role: "caregiver", offline: true },
+      "caregiver@medisense.demo": { id: "c1", name: "Priya Johnson", email: emailLower, role: "caregiver", offline: true },
+      "dr.chen@medisense.demo": { id: "d1", name: "Dr. Sarah Chen", email: emailLower, role: "doctor", offline: true },
+      "doctor@medisense.demo": { id: "d1", name: "Dr. Sarah Chen", email: emailLower, role: "doctor", offline: true },
+    };
+
     const accounts = getLocalAccounts();
     const existing = accounts[emailLower];
     if (existing) {
-      if (expectedRole && existing.role !== expectedRole) {
-        throw new Error(`This account is registered as a ${existing.role}, not a ${expectedRole}.`);
+      const validPw = await verifyLocalPassword(existing, password);
+      if (!validPw) {
+        throw new Error("Incorrect email or password.");
       }
-      setToken("local_token_" + existing.id);
-      setCachedUser(existing);
-      return existing;
+      if (expectedRole && existing.role !== expectedRole) {
+        throw new Error(`This account is registered as "${existing.role}", not "${expectedRole}".`);
+      }
+      if (existing.password && !existing.passwordHash) {
+        const passwordHash = await hashLocalPassword(password);
+        const { password: _removed, ...rest } = existing;
+        accounts[emailLower] = { ...rest, passwordHash };
+        saveLocalAccounts(accounts);
+      }
+      const safeUser = sanitizeLocalUser(existing);
+      setToken("local_token_" + safeUser.id);
+      setCachedUser(safeUser);
+      initSessionMeta(safeUser);
+      broadcastAuthEvent("LOGIN", { userId: safeUser.id });
+      return safeUser;
     }
 
-    // 3. Fallback: dynamically create local session in standalone mode
-    const user = {
-      id: "usr_" + Math.random().toString(36).slice(2, 10),
-      name: email.split("@")[0],
-      email: emailLower,
-      role: expectedRole || "patient",
-      createdAt: new Date().toISOString(),
-      offline: true,
-    };
-    accounts[emailLower] = { ...user, password };
-    saveLocalAccounts(accounts);
-    setToken("local_token_" + user.id);
-    setCachedUser(user);
-    return user;
+    const demoUser = demoAccounts[emailLower];
+    if (demoUser) {
+      if (password !== "demo1234") {
+        throw new Error("Incorrect email or password.");
+      }
+      if (expectedRole && demoUser.role !== expectedRole) {
+        throw new Error(`This account is registered as "${demoUser.role}", not "${expectedRole}".`);
+      }
+      setToken("local_token_" + demoUser.id);
+      setCachedUser(demoUser);
+      initSessionMeta(demoUser);
+      broadcastAuthEvent("LOGIN", { userId: demoUser.id });
+      return demoUser;
+    }
+
+    throw new Error("Incorrect email or password.");
   }
 
   const body = await jsonFetch("/api/auth/login", {
@@ -270,14 +526,17 @@ export async function login(email, password, expectedRole) {
   });
   setToken(body.token);
   setCachedUser(body.user);
+  initSessionMeta(body.user, body.sessionPolicy);
+  broadcastAuthEvent("LOGIN", { userId: body.user?.id });
   return body.user;
 }
 
 export async function logout() {
   const token = getToken();
-  setToken(null);
-  setCachedUser(null);
-  if (token && API_BASE) {
+  const prevUser = getCachedUser();
+  clearAuthCredentials({ clearPhiCache: !isStandaloneMode(), userId: prevUser?.id });
+  broadcastAuthEvent("LOGOUT", { userId: prevUser?.id });
+  if (token && !isStandaloneMode()) {
     try {
       await fetch(`${API_BASE}/api/auth/logout`, {
         method: "POST",
@@ -287,16 +546,48 @@ export async function logout() {
   }
 }
 
+let inFlightWhoAmI = null;
 export async function whoAmI() {
-  if (!API_BASE) {
+  const validity = checkSessionValidity();
+  if (!validity.valid) {
+    expireSession(validity.reason, validity.message);
+    throw new Error(validity.message);
+  }
+  if (isStandaloneMode()) {
     return getCachedUser();
   }
-  const body = await authFetch("/api/me");
-  setCachedUser(body.user);
-  return body.user;
+  if (inFlightWhoAmI) return inFlightWhoAmI;
+  inFlightWhoAmI = authFetch("/api/me")
+    .then((body) => {
+      setCachedUser(body.user);
+      if (body.sessionPolicy) {
+        const cur = getSessionMeta();
+        if (!cur || cur.userId !== body.user?.id) {
+          initSessionMeta(body.user, body.sessionPolicy);
+        } else {
+          saveSessionMeta({
+            ...cur,
+            idleTimeoutMs: body.sessionPolicy.idleTimeoutMs,
+            absoluteLifetimeMs: body.sessionPolicy.absoluteLifetimeMs,
+            expiresAt: body.sessionPolicy.absoluteExpiresAt || cur.expiresAt,
+          });
+        }
+      }
+      return body.user;
+    })
+    .finally(() => {
+      inFlightWhoAmI = null;
+    });
+  return inFlightWhoAmI;
 }
 
-const RESET_CODES_KEY = "medisense_reset_codes";
+export async function pingSession() {
+  touchSessionActivity(Date.now(), { force: true });
+  if (isStandaloneMode() || !isConnected()) return { ok: true };
+  return authFetch("/api/auth/session/ping", { method: "POST" });
+}
+
+const RESET_CODES_KEY = "medisense_reset_challenges";
 
 function getResetCodes() {
   try {
@@ -313,57 +604,44 @@ function saveResetCodes(codes) {
 }
 
 export async function forgotPassword(email) {
-  if (!API_BASE) {
+  if (isStandaloneMode()) {
     const cleanEmail = String(email || "").toLowerCase().trim();
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const codes = getResetCodes();
-    codes[cleanEmail] = {
-      code,
-      expiresAt: Date.now() + 15 * 60 * 1000,
-    };
-    saveResetCodes(codes);
-
-    let emailSent = false;
-
-    // 1. Dispatch via serverless endpoint (/api/send-reset-code)
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      throw new Error("Please enter a valid email address.");
+    }
+    let res;
+    let data = {};
     try {
-      const serverlessRes = await fetch("/api/send-reset-code", {
+      res = await fetch("/api/send-reset-code", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: cleanEmail, code }),
+        body: JSON.stringify({ action: "send", email: cleanEmail }),
       });
-      if (serverlessRes.ok) {
-        emailSent = true;
-      }
-    } catch {}
+      data = await res.json().catch(() => ({}));
+    } catch {
+      throw new Error("Password reset service is currently unreachable. Connect to MediSense server or deploy /api/send-reset-code.");
+    }
 
-    const web3formsKey = import.meta.env.VITE_WEB3FORMS_KEY;
-    if (!emailSent && web3formsKey) {
-      try {
-        await fetch("https://api.web3forms.com/submit", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            access_key: web3formsKey,
-            to_email: cleanEmail,
-            subject: `MediSense Password Reset Code: ${code}`,
-            message: `Your 6-digit MediSense password reset verification code is: ${code} (expires in 15 minutes).`,
-          }),
-        });
-        emailSent = true;
-      } catch (e) {
-        console.warn("[medisense-email] Web3Forms delivery error:", e);
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 405 || res.status === 503) {
+        throw new Error(data.error || "Password reset emails require the MediSense server or Resend API to be configured.");
       }
+      throw new Error(data.error || `Failed to send reset code (${res.status}).`);
+    }
+
+    if (data.challenge) {
+      const codes = getResetCodes();
+      codes[cleanEmail] = {
+        challenge: data.challenge,
+        expiresAt: data.expiresAt ? new Date(data.expiresAt).getTime() : Date.now() + 15 * 60 * 1000,
+      };
+      saveResetCodes(codes);
     }
 
     return {
       ok: true,
-      code,
-      emailSent,
-      devResetToken: code,
-      message: emailSent
-        ? `A 6-digit password reset code has been sent directly to ${cleanEmail}. Check your inbox!`
-        : `A 6-digit password reset code was generated for ${cleanEmail}. Check your inbox or enter the code below.`,
+      emailSent: true,
+      message: `If an account exists for ${cleanEmail}, a 6-digit password reset code has been sent.`,
     };
   }
   return jsonFetch("/api/auth/forgot-password", {
@@ -372,48 +650,111 @@ export async function forgotPassword(email) {
   });
 }
 
-export async function resetPassword(token, newPassword, email) {
-  if (!API_BASE) {
-    const cleanToken = String(token || "").trim();
+export async function verifyResetOtp(email, otp) {
+  const cleanEmail = String(email || "").toLowerCase().trim();
+  const cleanOtp = String(otp || "").trim();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error("Please enter a valid email address.");
+  }
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    throw new Error("Please enter the 6-digit verification code sent to your email.");
+  }
+
+  if (isStandaloneMode()) {
     const codes = getResetCodes();
-    let matchedEmail = null;
-
-    for (const [em, entry] of Object.entries(codes)) {
-      if (entry.code === cleanToken) {
-        if (entry.expiresAt < Date.now()) {
-          throw new Error("This reset code has expired. Please request a new code.");
-        }
-        matchedEmail = em;
-        break;
-      }
-    }
-
-    if (!matchedEmail && cleanToken !== "local_reset_token") {
-      throw new Error("Invalid 6-digit verification code. Please check the code and try again.");
-    }
-
-    const targetEmail = matchedEmail || (email ? email.toLowerCase().trim() : null);
-    if (targetEmail) {
-      const accounts = getLocalAccounts();
-      if (accounts[targetEmail]) {
-        accounts[targetEmail].password = newPassword;
-        saveLocalAccounts(accounts);
-      }
-      delete codes[targetEmail];
+    const entry = codes[cleanEmail];
+    if (!entry?.challenge || (entry.expiresAt && entry.expiresAt < Date.now())) {
+      delete codes[cleanEmail];
       saveResetCodes(codes);
+      throw new Error("No active reset challenge found or code expired. Please request a new code.");
     }
+    const verifyRes = await fetch("/api/send-reset-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: "verify",
+        email: cleanEmail,
+        code: cleanOtp,
+        challenge: entry.challenge,
+      }),
+    });
+    const verifyBody = await verifyRes.json().catch(() => ({}));
+    if (!verifyRes.ok || !verifyBody.verified || !verifyBody.resetProof) {
+      throw new Error(verifyBody.error || "Invalid or expired 6-digit verification code.");
+    }
+    codes[cleanEmail] = {
+      resetProof: verifyBody.resetProof,
+      expiresAt: Date.now() + 15 * 60 * 1000,
+    };
+    saveResetCodes(codes);
+    return { ok: true, verified: true, resetGrant: verifyBody.resetProof };
+  }
+
+  return jsonFetch("/api/auth/verify-reset-otp", {
+    method: "POST",
+    body: JSON.stringify({ email: cleanEmail, otp: cleanOtp }),
+  });
+}
+
+export async function resetPassword(token, newPassword, email) {
+  if (isStandaloneMode()) {
+    const cleanToken = String(token || "").trim();
+    const cleanEmail = String(email || "").toLowerCase().trim();
+    if (!cleanEmail) {
+      throw new Error("Email address is required to verify your reset code.");
+    }
+    if (typeof newPassword !== "string" || newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+      throw new Error("New password must be at least 8 characters and include a letter and a number.");
+    }
+
+    const codes = getResetCodes();
+    const entry = codes[cleanEmail];
+    if (!entry || (entry.expiresAt && entry.expiresAt < Date.now())) {
+      delete codes[cleanEmail];
+      saveResetCodes(codes);
+      throw new Error("Reset session expired or not verified. Please request a new code.");
+    }
+
+    let consumePayload;
+    if (entry.resetProof && cleanToken === entry.resetProof) {
+      consumePayload = { action: "consume", email: cleanEmail, challenge: entry.resetProof };
+    } else if (/^\d{6}$/.test(cleanToken) && entry.challenge) {
+      consumePayload = { action: "verify", email: cleanEmail, code: cleanToken, challenge: entry.challenge };
+    } else {
+      throw new Error("Please verify your 6-digit verification code first.");
+    }
+
+    const verifyRes = await fetch("/api/send-reset-code", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(consumePayload),
+    });
+    const verifyBody = await verifyRes.json().catch(() => ({}));
+    if (!verifyRes.ok) {
+      throw new Error(verifyBody.error || "Invalid or expired verification code.");
+    }
+
+    const accounts = getLocalAccounts();
+    if (accounts[cleanEmail]) {
+      const passwordHash = await hashLocalPassword(newPassword);
+      const { password: _removed, ...rest } = accounts[cleanEmail];
+      accounts[cleanEmail] = { ...rest, passwordHash };
+      saveLocalAccounts(accounts);
+    }
+    delete codes[cleanEmail];
+    saveResetCodes(codes);
 
     return { ok: true, message: "Password updated successfully. You can now sign in with your new password." };
   }
   return jsonFetch("/api/auth/reset-password", {
     method: "POST",
-    body: JSON.stringify({ token, newPassword }),
+    body: JSON.stringify({ ...(email ? { email } : {}), token, newPassword }),
   });
 }
 
 export async function verifyEmail(token) {
-  if (!API_BASE) {
-    return { ok: true, message: "Browser Mode: Email verified successfully." };
+  if (isStandaloneMode()) {
+    return { ok: true, emailVerified: true, message: "Browser Mode: Email verified." };
   }
   return jsonFetch("/api/auth/verify-email", {
     method: "POST",
@@ -422,23 +763,23 @@ export async function verifyEmail(token) {
 }
 
 export async function deleteAccount(password) {
-  if (!API_BASE) {
-    const cached = getCachedUser();
+  const cached = getCachedUser();
+  if (isStandaloneMode()) {
     if (cached?.email) {
       const accounts = getLocalAccounts();
       delete accounts[cached.email.toLowerCase()];
       saveLocalAccounts(accounts);
     }
-    setToken(null);
-    setCachedUser(null);
+    clearAuthCredentials({ clearPhiCache: true, userId: cached?.id });
+    broadcastAuthEvent("LOGOUT", { userId: cached?.id });
     return { ok: true };
   }
   const res = await authFetch("/api/auth/account", {
     method: "DELETE",
     body: JSON.stringify({ password }),
   });
-  setToken(null);
-  setCachedUser(null);
+  clearAuthCredentials({ clearPhiCache: true, userId: cached?.id });
+  broadcastAuthEvent("LOGOUT", { userId: cached?.id });
   return res;
 }
 
@@ -485,7 +826,11 @@ export async function updateConsent(consentType, granted) {
 /* -------------------------------- documents -------------------------------- */
 
 export async function listDocuments() {
-  return authFetch("/api/documents");
+  const res = await authFetch("/api/documents");
+  return {
+    ...res,
+    documents: Array.isArray(res?.documents) ? res.documents.map(normalizeDocumentMeta) : [],
+  };
 }
 
 export async function uploadDocument(file, category = "Other") {
@@ -503,8 +848,11 @@ export async function uploadDocument(file, category = "Other") {
   try {
     body = await res.json();
   } catch {}
-  if (!res.ok) throw new Error(body.error || `Upload failed (${res.status})`);
-  return body.document;
+  if (!res.ok) {
+    handleAuthExpired(res.status, body.error);
+    throw new Error(body.error || `Upload failed (${res.status})`);
+  }
+  return normalizeDocumentMeta(body.document);
 }
 
 export async function fetchDocumentBlob(id) {
@@ -519,6 +867,7 @@ export async function fetchDocumentBlob(id) {
       const b = await res.json();
       if (b.error) msg = b.error;
     } catch {}
+    handleAuthExpired(res.status, msg);
     throw new Error(msg);
   }
   return res.blob();
@@ -531,7 +880,7 @@ export async function deleteDocument(id) {
 /* ----------------------------------- AI ------------------------------------ */
 
 export async function askAI({ messages, patientContext, stream = true, onChunk }) {
-  if (!API_BASE) {
+  if (isStandaloneMode()) {
     const err = new Error("Gemini AI assistant requires a live MediSense backend server with GEMINI_API_KEY configured.");
     err.code = "AI_NOT_CONFIGURED";
     throw err;
@@ -557,6 +906,7 @@ export async function askAI({ messages, patientContext, stream = true, onChunk }
     try {
       body = await res.json();
     } catch {}
+    handleAuthExpired(res.status, body.error);
     const err = new Error(body.error || `AI request failed (${res.status})`);
     err.status = res.status;
     err.code = body.code;
@@ -661,6 +1011,25 @@ export async function doctorPrescribeMedication(patientId, medData) {
   });
 }
 
+export async function doctorUpdatePrescription(patientId, medId, updates) {
+  return authFetch(
+    `/api/doctor/patients/${encodeURIComponent(patientId)}/prescriptions/${encodeURIComponent(medId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(updates),
+    }
+  );
+}
+
+export async function doctorDeletePrescription(patientId, medId) {
+  return authFetch(
+    `/api/doctor/patients/${encodeURIComponent(patientId)}/prescriptions/${encodeURIComponent(medId)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
 export async function fetchDoctorAppointments() {
   return authFetch("/api/doctor/appointments");
 }
@@ -676,10 +1045,42 @@ export async function updateDoctorProfile(profileData) {
   });
 }
 
+export async function fetchClinicDoctors() {
+  return authFetch("/api/doctors");
+}
+
+export async function fetchSharedDoctors() {
+  return authFetch("/api/care/doctors");
+}
+
 export async function shareWithDoctor(doctorEmail, permissions) {
   return authFetch("/api/care/share-doctor", {
     method: "POST",
     body: JSON.stringify({ doctorEmail, permissions }),
+  });
+}
+
+export async function revokeDoctorShare(doctorId) {
+  return authFetch(`/api/care/share-doctor/${encodeURIComponent(doctorId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function fetchAvailability(doctorId) {
+  const qs = doctorId ? `?doctorId=${encodeURIComponent(doctorId)}` : "";
+  return authFetch(`/api/availability${qs}`);
+}
+
+export async function createAvailabilitySlot(slotData) {
+  return authFetch("/api/doctor/availability", {
+    method: "POST",
+    body: JSON.stringify(slotData),
+  });
+}
+
+export async function deleteAvailabilitySlot(slotId) {
+  return authFetch(`/api/doctor/availability/${encodeURIComponent(slotId)}`, {
+    method: "DELETE",
   });
 }
 
@@ -696,6 +1097,12 @@ export async function sendChatMessage(patientId, text) {
   });
 }
 
+export async function markMessagesRead(patientId) {
+  return authFetch(`/api/messages/${encodeURIComponent(patientId)}/read`, {
+    method: "POST",
+  });
+}
+
 /* ------------------------------ appointments ------------------------------- */
 
 export async function fetchAppointments() {
@@ -706,6 +1113,19 @@ export async function bookAppointment(apptData) {
   return authFetch("/api/appointments", {
     method: "POST",
     body: JSON.stringify(apptData),
+  });
+}
+
+export async function updateAppointment(id, updates) {
+  return authFetch(`/api/appointments/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(updates),
+  });
+}
+
+export async function cancelAppointment(id) {
+  return authFetch(`/api/appointments/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 

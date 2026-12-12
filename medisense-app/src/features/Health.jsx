@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceArea } from "recharts";
 import {
   HeartPulse, Activity as ActivityIcon, Moon, Apple, Ruler, Wind, Footprints, Smile,
@@ -129,7 +129,14 @@ export function MetricDetail({ patient, metricKey, updatePatient, onBack }) {
     toast("Reading deleted");
   };
 
-  const chartHeight = typeof window !== "undefined" && window.innerWidth < 640 ? 200 : 280;
+  const [chartHeight, setChartHeight] = useState(() =>
+    typeof window !== "undefined" && window.innerWidth < 640 ? 200 : 280
+  );
+  useEffect(() => {
+    const onResize = () => setChartHeight(window.innerWidth < 640 ? 200 : 280);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   return (
     <div>
@@ -584,7 +591,7 @@ function BMIGauge({ bmi, bmiInfo }) {
   if (bmi == null) return null;
   // Clamp BMI between 15–40 for display
   const pct = Math.min(100, Math.max(0, ((bmi - 15) / (40 - 15)) * 100));
-  const color = bmiInfo?.tone === "good" ? COLORS.success : bmiInfo?.tone === "monitor" ? COLORS.amber : COLORS.danger;
+  const color = bmiInfo?.tone === "stable" ? COLORS.success : bmiInfo?.tone === "monitor" ? COLORS.amber : COLORS.danger;
   return (
     <div className="mt-3">
       <div className="flex items-center justify-between text-[11.5px] mb-1" style={{ color: COLORS.inkSoft }}>
@@ -806,6 +813,9 @@ function HydrationSection({ patient, updatePatient }) {
   const list = patient.hydration || [];
   const rec = list.find((h) => h.date === today) || { ml: 0, targetMl: 2000 };
   const [targetInput, setTargetInput] = useState(String(rec.targetMl || 2000));
+  useEffect(() => {
+    setTargetInput(String(rec.targetMl || 2000));
+  }, [rec.targetMl]);
   const last7 = list.filter((h) => h.date >= addDays(today, -6)).map((h) => ({ date: h.date.slice(5), ml: h.ml }));
 
   const addWater = async (delta) => {

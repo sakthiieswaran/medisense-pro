@@ -79,8 +79,8 @@ function SectionCard({ icon: Icon, title, action, onAction, onCancel, children, 
 
 function SettingRow({ label, description, control }) {
   return (
-    <div className="flex items-center justify-between py-3.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
-      <div className="pr-4 min-w-0">
+    <div className="flex flex-wrap items-center justify-between gap-3 py-3.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
+      <div className="pr-2 min-w-0 flex-1 basis-[180px]">
         <div className="text-[14px] font-medium" style={{ color: COLORS.ink }}>{label}</div>
         {description && <div className="text-[12px] mt-0.5 leading-snug" style={{ color: COLORS.inkSoft }}>{description}</div>}
       </div>
@@ -130,7 +130,7 @@ export function AccountSyncCard({ data, setData }) {
     setBusy(true);
     try {
       const account = mode === "register"
-        ? await apiRegister(name, email, password, { role: "patient", acceptConsent: true })
+        ? await apiRegister(name, email, password, { role: "patient", consentPrivacy: true, consentHealthProcessing: true })
         : await apiLogin(email, password);
       setUser(account);
       setConnected(true);
@@ -447,7 +447,8 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
     try {
       const res = await enableNotificationsAndPush();
       setPerm(getNotificationPermission());
-      if (res.mode === "web-push") toast("Web Push reminders enabled on server");
+      if (res.pushSubscribed) toast("Web Push reminders enabled on server");
+      else if (res.vapidUnavailable) toast("Foreground browser alerts enabled (Web Push VAPID not configured on server)");
       else toast("Browser notifications enabled for foreground reminders");
     } catch (err) {
       setPerm(getNotificationPermission());
@@ -571,7 +572,8 @@ const SOURCE_ICON = { manual: Smartphone, wearable: Watch, bp_monitor: Gauge, gl
 
 const DPDP_CONSENTS = [
   { key: "privacy_and_health_processing", label: "Core Health Data Storage", body: "Store and sync medications, vitals, and medical records on your MediSense account." },
-  { key: "ai_insights_processing", label: "AI Insights Context", body: "Include summarized metrics when asking questions in Gemini AI Insights." },
+  { key: "ai_insights", label: "AI Insights Context", body: "Include summarized metrics when asking questions in Gemini AI Insights." },
+  { key: "caregiver_sharing", label: "Caregiver Data Sharing", body: "Allow active family caregivers to access categories shared under Care -> Shared Health Data." },
   { key: "push_reminders", label: "Medication Push Notifications", body: "Deliver browser reminders for scheduled medication doses." },
 ];
 
@@ -745,10 +747,10 @@ export function PrivacyCenter({ patient, updatePatient, data, onAccountDeleted }
       </SectionCard>
 
       {/* Audit log */}
-      {isAccountConnected() && (privacySummary?.recentAudit?.length > 0) && (
+      {isAccountConnected() && (privacySummary?.auditLogs?.length > 0) && (
         <SectionCard icon={History} title="Recent Security & Audit Log">
           <div className="space-y-1.5 max-h-[220px] overflow-y-auto text-[12.5px]">
-            {privacySummary.recentAudit.slice(0, 12).map((ev) => (
+            {privacySummary.auditLogs.slice(0, 12).map((ev) => (
               <div key={ev.id} className="flex items-center justify-between py-1.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
                 <span className="font-medium">{ev.action}</span>
                 <span style={{ color: COLORS.inkSoft }}>{ev.created_at?.slice(0, 19).replace("T", " ")}</span>
@@ -780,7 +782,7 @@ export function PrivacyCenter({ patient, updatePatient, data, onAccountDeleted }
             Permanently delete your MediSense account, synced health records, uploaded documents, and caregiver connections. This action cannot be undone under DPDP Right to Erasure.
           </p>
           <div className="flex flex-wrap items-end gap-3">
-            <div className="w-64">
+            <div className="w-full sm:w-64">
               <Field label="Confirm password" type="password" value={deletePassword} onChange={(e) => setDeletePassword(e.target.value)} placeholder="Enter account password" />
             </div>
             <button onClick={handleEraseAccount} disabled={deletingAcc || !deletePassword}

@@ -159,9 +159,13 @@ export function timelineEvents(patient, { date = todayISO(), days = 1 } = {}) {
       status: l.status });
   });
 
-  patient.healthRecords.filter((r) => r.date >= cutoff && r.date <= date).forEach((r) => {
-    events.push({ id: r.id + "-hr", date: r.date, time: "09:00", category: CATEGORIES.VITALS, title: `Heart rate recorded — ${r.heartRate} BPM` });
-    events.push({ id: r.id + "-bp", date: r.date, time: "09:05", category: CATEGORIES.VITALS, title: `Blood pressure recorded — ${r.systolic}/${r.diastolic} mmHg` });
+  (patient.healthRecords || []).filter((r) => r.date >= cutoff && r.date <= date).forEach((r) => {
+    if (r.heartRate != null && r.heartRate !== "") {
+      events.push({ id: r.id + "-hr", date: r.date, time: "09:00", category: CATEGORIES.VITALS, title: `Heart rate recorded — ${r.heartRate} BPM` });
+    }
+    if (r.systolic != null && r.diastolic != null && r.systolic !== "" && r.diastolic !== "") {
+      events.push({ id: r.id + "-bp", date: r.date, time: "09:05", category: CATEGORIES.VITALS, title: `Blood pressure recorded — ${r.systolic}/${r.diastolic} mmHg` });
+    }
   });
 
   (patient.nutrition || []).filter((n) => n.date >= cutoff && n.date <= date).forEach((n) => {

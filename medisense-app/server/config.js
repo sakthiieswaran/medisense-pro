@@ -66,14 +66,54 @@ function parsePort(rawPort) {
 }
 
 function parseJwtExpiry(rawExpiry) {
-  const value = String(rawExpiry || "24h").trim();
+  const value = String(rawExpiry || "12h").trim();
   const match = value.match(JWT_EXPIRY_RE);
   if (!match || Number(match[1]) <= 0) {
     throw new Error(
-      `[medisense-config] FATAL: JWT_EXPIRY must be a positive duration (e.g. "24h", "12h", "7d", or seconds).`
+      `[medisense-config] FATAL: JWT_EXPIRY must be a positive duration (e.g. "12h", "24h", "7d", or seconds).`
     );
   }
   return value;
+}
+
+function parseSessionIdleTimeoutMs(rawMinutes, rawMs) {
+  if (rawMs !== undefined && rawMs !== null && String(rawMs).trim() !== "") {
+    const ms = Number(rawMs);
+    if (!Number.isFinite(ms) || ms <= 0) {
+      throw new Error("[medisense-config] FATAL: SESSION_IDLE_TIMEOUT_MS must be a positive number.");
+    }
+    return ms;
+  }
+  if (rawMinutes === undefined || rawMinutes === null || String(rawMinutes).trim() === "") {
+    return 30 * 60 * 1000;
+  }
+  const mins = Number(rawMinutes);
+  if (!Number.isFinite(mins) || mins <= 0 || mins > 10080) {
+    throw new Error(
+      "[medisense-config] FATAL: SESSION_IDLE_TIMEOUT_MINUTES must be between 1 and 10080."
+    );
+  }
+  return Math.round(mins * 60 * 1000);
+}
+
+function parseSessionAbsoluteLifetimeMs(rawHours, rawMs) {
+  if (rawMs !== undefined && rawMs !== null && String(rawMs).trim() !== "") {
+    const ms = Number(rawMs);
+    if (!Number.isFinite(ms) || ms <= 0) {
+      throw new Error("[medisense-config] FATAL: SESSION_ABSOLUTE_LIFETIME_MS must be a positive number.");
+    }
+    return ms;
+  }
+  if (rawHours === undefined || rawHours === null || String(rawHours).trim() === "") {
+    return 12 * 60 * 60 * 1000;
+  }
+  const hrs = Number(rawHours);
+  if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 720) {
+    throw new Error(
+      "[medisense-config] FATAL: SESSION_ABSOLUTE_LIFETIME_HOURS must be between 0.01 and 720."
+    );
+  }
+  return Math.round(hrs * 60 * 60 * 1000);
 }
 
 function resolveJwtSecret(rawSecret, nodeEnv) {
@@ -400,6 +440,14 @@ export function validateConfig(env = process.env, options = {}) {
 
   const port = parsePort(options.port !== undefined ? options.port : env.PORT);
   const jwtExpiry = parseJwtExpiry(options.jwtExpiry || env.JWT_EXPIRY);
+  const sessionIdleTimeoutMs =
+    options.sessionIdleTimeoutMs !== undefined
+      ? Number(options.sessionIdleTimeoutMs)
+      : parseSessionIdleTimeoutMs(env.SESSION_IDLE_TIMEOUT_MINUTES, env.SESSION_IDLE_TIMEOUT_MS);
+  const sessionAbsoluteLifetimeMs =
+    options.sessionAbsoluteLifetimeMs !== undefined
+      ? Number(options.sessionAbsoluteLifetimeMs)
+      : parseSessionAbsoluteLifetimeMs(env.SESSION_ABSOLUTE_LIFETIME_HOURS, env.SESSION_ABSOLUTE_LIFETIME_MS);
   const jwtSecret = resolveJwtSecret(
     options.jwtSecret !== undefined ? options.jwtSecret : env.JWT_SECRET,
     nodeEnv
@@ -456,9 +504,11 @@ export function validateConfig(env = process.env, options = {}) {
     port,
     jwtSecret,
     jwtExpiry,
+    sessionIdleTimeoutMs,
+    sessionAbsoluteLifetimeMs,
     allowedOrigins,
     enableDemoAccounts,
-    returnDevTokens: isProd ? false : nodeEnv === "test" || returnDevTokens,
+    returnDevTokens: isProd ? false : Boolean(options.returnDevTokens ?? (nodeEnv === "test" || returnDevTokens)),
     enableOpenFdaLookup,
     doctorInviteCode: doctorInviteCode || null,
     gemini,

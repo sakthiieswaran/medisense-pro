@@ -155,30 +155,35 @@ function makeWorkouts(days) {
 export function buildSeedData() {
   const doctor = {
     id: "doc1", name: "Dr. Sarah Chen", specialty: "Internal Medicine & Endocrinology",
-    email: "dr.chen@medisense.demo", phone: "+1 555-0177",
+    email: "dr.chen@medisense.demo", phone: "+1 555-0188", clinic: "MediSense Clinic — Suite 4B",
   };
   const doctors = [
     doctor,
-    { id: "doc2", name: "Dr. Vikram Rao", specialty: "Cardiology", email: "dr.rao@medisense.demo", phone: "+1 555-0188" },
+    { id: "doc2", name: "Dr. Vikram Rao", specialty: "Cardiology", email: "dr.rao@medisense.demo", phone: "+1 555-0194", clinic: "MediSense Heart & Vascular Center" },
   ];
 
   // ---- Patient 1: Alex Johnson (the demo patient login) ----
   const p1Meds = [
     { id: "m1", name: "Metformin", genericName: "Metformin HCl", dosage: "500", unit: "mg",
       frequency: "Twice daily", timesPerDay: 2, times: ["08:00", "20:00"],
-      startDate: addDays(todayISO(), -60), endDate: "", withFood: true,
+      startDate: addDays(todayISO(), -90), endDate: "", withFood: true,
       instructions: "Take after meals to reduce stomach upset.", notes: "For blood sugar management.", active: true,
       source: "doctor", currentStock: 10, refillThreshold: 7 },
+    { id: "m-lisinopril", name: "Lisinopril", genericName: "Lisinopril USP", dosage: "10", unit: "mg",
+      frequency: "Once daily", timesPerDay: 1, times: ["08:00"],
+      startDate: addDays(todayISO(), -120), endDate: "", withFood: false,
+      instructions: "Take every morning at the same time.", notes: "Blood pressure and renal protection.", active: true,
+      source: "doctor", currentStock: 26, refillThreshold: 7 },
     { id: "m2", name: "Aspirin", genericName: "Acetylsalicylic acid", dosage: "75", unit: "mg",
       frequency: "Once daily", timesPerDay: 1, times: ["08:00"],
-      startDate: addDays(todayISO(), -60), endDate: "", withFood: true,
+      startDate: addDays(todayISO(), -180), endDate: "", withFood: true,
       instructions: "Low-dose, take with breakfast.", notes: "For cardiovascular protection.", active: true,
-      source: "doctor", currentStock: 24, refillThreshold: 7 },
+      source: "doctor", currentStock: 34, refillThreshold: 7 },
     { id: "m3", name: "Vitamin D3", genericName: "Cholecalciferol", dosage: "1000", unit: "IU",
       frequency: "Once daily", timesPerDay: 1, times: ["13:00"],
-      startDate: addDays(todayISO(), -60), endDate: "", withFood: false,
-      instructions: "Take with a glass of water.", notes: "", active: true,
-      source: "patient", currentStock: 42, refillThreshold: 7 },
+      startDate: addDays(todayISO(), -60), endDate: "", withFood: true,
+      instructions: "Take with lunch.", notes: "", active: true,
+      source: "patient", currentStock: 42, refillThreshold: 10 },
   ];
   let p1Logs = [];
   p1Meds.forEach((med) => {
@@ -234,12 +239,13 @@ export function buildSeedData() {
 
   const patients = [
     {
-      id: "p1", name: "Alex Johnson", age: 68, dob: addDays(todayISO(), -68 * 365), sex: "Male",
+      id: "p1", name: "Alex Johnson", age: 68, dob: "1958-04-14", sex: "Male", bloodGroup: "O+",
       email: "alex@medisense.demo", phone: "+1 555-0142",
-      emergencyContact: "Priya Johnson — +1 555-0198", conditions: "Type 2 Diabetes, Hypertension", allergies: "Penicillin",
+      emergencyContact: { name: "Priya Johnson", relation: "Spouse", phone: "+1 555-0198" }, conditions: "Type 2 Diabetes, Essential Hypertension", allergies: "Penicillin",
       medications: p1Meds, logs: p1Logs, healthRecords: p1Health,
       notifications: [
         { id: uid(), type: "missed", category: "medication", severity: "warning", message: "Your 8:00 PM Metformin dose was marked Missed.", date: addDays(todayISO(), -1), read: false },
+        { id: uid(), type: "refill", category: "medication", severity: "warning", message: "Refill reminder: Metformin 500mg has 10 doses (~5 days) remaining.", date: todayISO(), read: false },
         { id: uid(), type: "pattern", category: "health", severity: "warning", message: "Your 8:00 PM dose has been missed several times recently. Consider an earlier reminder.", date: addDays(todayISO(), -2), read: true },
       ],
       aiMessages: [], nextVisit: null,
@@ -286,14 +292,20 @@ export function buildSeedData() {
         documents: [],
       },
       appointmentHistory: [
-        { id: uid(), date: addDays(todayISO(), -60), time: "10:00", doctorId: "doc1", doctorName: "Dr. Sarah Chen", type: "Routine Endocrine Review", location: "MediSense Clinic — Room 4", status: "completed", notes: "HbA1c improved to 6.8%. Continue current Metformin 500mg BID." },
+        { id: uid(), date: addDays(todayISO(), -45), time: "10:00", doctorId: "doc1", doctorName: "Dr. Sarah Chen", type: "Routine Endocrine Review", location: "MediSense Clinic — Suite 4B", status: "completed", notes: "HbA1c improved to 6.8%. Continue current Metformin 500mg BID." },
+        { id: uid(), date: addDays(todayISO(), -95), time: "14:30", doctorId: "doc2", doctorName: "Dr. Vikram Rao", type: "Cardiology Baseline Consult", location: "MediSense Heart & Vascular Center", status: "completed", notes: "Resting ECG normal sinus rhythm. Continue Lisinopril 10mg QD." },
       ],
       careTeam: [
         { id: uid(), name: "Dr. Sarah Chen", role: "Primary care / Endocrinology", type: "doctor", doctorId: "doc1" },
+        { id: uid(), name: "Dr. Vikram Rao", role: "Cardiology", type: "doctor", doctorId: "doc2" },
+        { id: uid(), name: "Priya Johnson", role: "Spouse · Primary Caregiver", type: "caregiver" },
       ],
       healthShares: [
         { id: uid(), granteeName: "Dr. Sarah Chen", granteeType: "doctor", doctorId: "doc1",
-          categories: { medications: true, vitals: true, activity: false, sleep: false, nutrition: false, records: true },
+          categories: { medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: true, records: true },
+          until: null, ongoing: true, grantedDate: addDays(todayISO(), -60) },
+        { id: uid(), granteeName: "Priya Johnson", granteeType: "caregiver",
+          categories: { medications: true, vitals: true, glucose: true, activity: true, sleep: true, records: true },
           until: null, ongoing: true, grantedDate: addDays(todayISO(), -60) },
       ],
       dataSources: [
@@ -311,19 +323,24 @@ export function buildSeedData() {
       },
     },
     {
-      id: "p2", name: "Meera Nair", age: 54, dob: addDays(todayISO(), -54 * 365), sex: "Female",
-      email: "meera@medisense.demo", phone: "+1 555-0233",
-      emergencyContact: "Arjun Nair — +1 555-0234", conditions: "Hypothyroidism", allergies: "None known",
-      medications: p2Meds, logs: p2Logs, healthRecords: [],
-      notifications: [], aiMessages: [], nextVisit: null, messages: [],
+      id: "p2", name: "Elena Alvarez", age: 56, dob: "1970-09-21", sex: "Female", bloodGroup: "A+",
+      email: "elena.demo@medisense.demo", phone: "+1 555-0243",
+      emergencyContact: { name: "Mateo Alvarez", relation: "Son", phone: "+1 555-0244" }, conditions: "Hypothyroidism, Hyperlipidemia", allergies: "Latex",
+      medications: p2Meds, logs: p2Logs, healthRecords: p1Health.slice(-30).map((h, i) => ({ ...h, id: `p2hr-${i}`, glucose: Math.max(85, h.glucose - 14) })),
+      notifications: [
+        { id: uid(), type: "appointment", category: "appointment", severity: "info", message: "Upcoming lab & thyroid review scheduled with Dr. Sarah Chen.", date: todayISO(), read: false },
+      ], aiMessages: [], nextVisit: null,
+      messages: [
+        { id: uid(), sender: "doctor", text: "Your recent TSH came back at 2.1 mIU/L — right on target.", date: addDays(todayISO(), -4), time: "14:20", read: true },
+      ],
       activity: makeActivity(30), sleep: makeSleep(30), nutrition: makeNutrition(14), hydration: makeHydration(14),
       mobility: makeMobility(30), mentalWellbeing: makeMentalWellbeing(14), workouts: makeWorkouts(30),
-      body: { heightCm: 162, bodyFatPct: 29, leanMassKg: 41, waistCm: 84, history: [] },
+      body: { heightCm: 163, bodyFatPct: 26, leanMassKg: 44, waistCm: 79, history: [] },
       records: { conditions: [{ id: uid(), name: "Hypothyroidism", dateAdded: addDays(todayISO(), -900), status: "Ongoing", notes: "" }], allergies: [], labResults: [
         { id: uid(), test: "TSH", result: "2.1", unit: "mIU/L", referenceRange: "0.4–4.0", date: addDays(todayISO(), -45), notes: "" },
       ], immunizations: [], procedures: [], documents: [] },
       careTeam: [{ id: uid(), name: "Dr. Sarah Chen", role: "Primary care", type: "doctor", doctorId: "doc1" }],
-      healthShares: [],
+      healthShares: [{ id: uid(), granteeName: "Dr. Sarah Chen", granteeType: "doctor", doctorId: "doc1", categories: { medications: true, vitals: true, records: true }, ongoing: true }],
       dataSources: [{ id: uid(), name: "MediSense manual entry", type: "manual", connected: true, lastSync: todayISO() }],
       goals: { dailySteps: 8000, sleepHours: 8, adherencePct: 95, weightTargetKg: null },
       dashboardPrefs: {
@@ -335,8 +352,8 @@ export function buildSeedData() {
     {
       id: "p3", name: "Robert Diaz", age: 72, dob: addDays(todayISO(), -72 * 365), sex: "Male",
       email: "robert@medisense.demo", phone: "+1 555-0311",
-      emergencyContact: "Elena Diaz — +1 555-0312", conditions: "Coronary Artery Disease", allergies: "Sulfa drugs",
-      medications: p3Meds, logs: p3Logs, healthRecords: [],
+      emergencyContact: { name: "Elena Diaz", relation: "Spouse", phone: "+1 555-0312" }, conditions: "Coronary Artery Disease", allergies: "Sulfa drugs",
+      medications: p3Meds, logs: p3Logs, healthRecords: p1Health.slice(-30).map((h, i) => ({ ...h, id: `p3hr-${i}`, systolic: h.systolic + 8 })),
       notifications: [
         { id: uid(), type: "missed", category: "medication", severity: "critical", message: "Clopidogrel 75mg dose was marked Missed.", date: addDays(todayISO(), -3), read: false },
       ], aiMessages: [], nextVisit: null, messages: [],

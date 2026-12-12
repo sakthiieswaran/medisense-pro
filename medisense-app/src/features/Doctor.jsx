@@ -12,9 +12,15 @@ import {
   fetchDoctorPatients,
   fetchDoctorPatientDetail,
   doctorPrescribeMedication,
+  doctorUpdatePrescription,
+  doctorDeletePrescription,
   fetchDoctorAppointments,
+  updateAppointment,
   fetchDoctorProfile,
   updateDoctorProfile,
+  fetchAvailability,
+  createAvailabilitySlot,
+  deleteAvailabilitySlot,
   isConnected,
 } from "../apiStorage.js";
 
@@ -34,7 +40,7 @@ export function DoctorPatientsList({ data, onSelect }) {
       setLoading(true);
       fetchDoctorPatients()
         .then((res) => {
-          if (res?.patients?.length) {
+          if (Array.isArray(res?.patients)) {
             const mapped = res.patients.map((sp) => ({
               id: sp.patientUserId || sp.relationshipId,
               patientUserId: sp.patientUserId,
@@ -52,8 +58,8 @@ export function DoctorPatientsList({ data, onSelect }) {
               allergies: sp.data?.allergies || "",
               healthShares: [
                 {
-                  doctorId: "self",
-                  categories: sp.permissions,
+                  doctorId: data?.doctor?.id || "self",
+                  categories: sp.permissions || {},
                   ongoing: true,
                 },
               ],
@@ -64,7 +70,7 @@ export function DoctorPatientsList({ data, onSelect }) {
         .catch(() => {})
         .finally(() => setLoading(false));
     }
-  }, []);
+  }, [data?.doctor?.id]);
 
   const patientList = serverPatients || data.patients;
 
@@ -90,10 +96,10 @@ export function DoctorPatientsList({ data, onSelect }) {
 
       <div className="flex flex-wrap gap-3 mb-5">
         <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by name or condition…"
-          className="flex-1 min-w-[200px] px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
+          className="w-full sm:w-auto sm:flex-1 sm:min-w-[200px] px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
           style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }} />
         <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}
-          className="px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
+          className="w-full sm:w-auto px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
           style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }}>
           <option value="attention">Sort: Needs attention first</option>
           <option value="name">Sort: Name (A–Z)</option>
@@ -224,8 +230,12 @@ function DoctorMedForm({ med, patient, onCancel, onSave }) {
   );
 }
 
+function findDoctorShare(patient, doctorId) {
+  return (patient?.healthShares || []).find((s) => s.doctorId === doctorId || s.doctorId === "self");
+}
+
 function SharedAccessPanel({ patient, doctorId }) {
-  const share = (patient.healthShares || []).find((s) => s.doctorId === doctorId);
+  const share = findDoctorShare(patient, doctorId);
   if (!share) {
     return (
       <Card className="p-5 mb-6" style={{ background: COLORS.surface2 }}>
@@ -248,7 +258,7 @@ function SharedAccessPanel({ patient, doctorId }) {
 }
 
 function AuthorizedVitalsPanel({ patient, doctorId }) {
-  const share = (patient.healthShares || []).find((s) => s.doctorId === doctorId);
+  const share = findDoctorShare(patient, doctorId);
   if (!share) return null;
   const keys = [];
   if (share.categories.vitals) keys.push("heartRate", "bloodPressure", "bloodOxygen");
@@ -257,7 +267,7 @@ function AuthorizedVitalsPanel({ patient, doctorId }) {
   return (
     <Card className="p-5 mb-6">
       <div className="font-semibold text-[14.5px] mb-3">Patient vitals (authorized)</div>
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-3">
         {keys.map((k) => {
           const def = VITAL_METRICS[k];
           const stats = seriesStats(metricSeries(patient, k, 14));
@@ -274,7 +284,7 @@ function AuthorizedVitalsPanel({ patient, doctorId }) {
 }
 
 function AuthorizedTrendsPanel({ patient, doctorId }) {
-  const share = (patient.healthShares || []).find((s) => s.doctorId === doctorId);
+  const share = findDoctorShare(patient, doctorId);
   if (!share) return null;
   const allowedLabels = new Set();
   if (share.categories.vitals) { allowedLabels.add("Heart Rate"); allowedLabels.add("Blood Pressure"); allowedLabels.add("Blood Oxygen"); }
@@ -298,7 +308,7 @@ function AuthorizedTrendsPanel({ patient, doctorId }) {
 }
 
 function AuthorizedInsightsPanel({ patient, doctorId }) {
-  const share = (patient.healthShares || []).find((s) => s.doctorId === doctorId);
+  const share = findDoctorShare(patient, doctorId);
   if (!share) return null;
   const allowedCategories = new Set();
   if (share.categories.medications) allowedCategories.add(CATEGORIES.MEDICATION);
@@ -320,7 +330,7 @@ function AuthorizedInsightsPanel({ patient, doctorId }) {
 }
 
 function AuthorizedRecordsPanel({ patient, doctorId }) {
-  const share = (patient.healthShares || []).find((s) => s.doctorId === doctorId);
+  const share = findDoctorShare(patient, doctorId);
   if (!share?.categories?.records) return null;
   const conditions = patient.records?.conditions || [];
   const allergies = patient.records?.allergies || [];
@@ -352,13 +362,74 @@ function AuthorizedRecordsPanel({ patient, doctorId }) {
   );
 }
 
-export function DoctorPatientDetail({ data, setData, patient, onBack }) {
+export function DoctorPatientDetail({ data, setData, patient: initialPatient, patientId, onBack }) {
+  const targetId = patientId || initialPatient?.patientUserId || initialPatient?.id;
+  const [remotePatient, setRemotePatient] = useState(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [serverAppts, setServerAppts] = useState([]);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [visitDate, setVisitDate] = useState(patient?.nextVisit?.date || "");
-  const [visitTime, setVisitTime] = useState(patient?.nextVisit?.time || "");
-  const [visitType, setVisitType] = useState(patient?.nextVisit?.type || "Follow-up");
+  const [visitDate, setVisitDate] = useState(initialPatient?.nextVisit?.date || "");
+  const [visitTime, setVisitTime] = useState(initialPatient?.nextVisit?.time || "");
+  const [visitType, setVisitType] = useState(initialPatient?.nextVisit?.type || "Follow-up");
   const [consultNote, setConsultNote] = useState("");
+
+  useEffect(() => {
+    if (!isConnected() || !targetId) return;
+    let active = true;
+    setLoadingDetail(true);
+    Promise.all([
+      fetchDoctorPatientDetail(targetId).catch(() => null),
+      fetchDoctorAppointments().catch(() => null),
+    ]).then(([res, apptsRes]) => {
+      if (!active) return;
+      if (res?.patient) {
+        const sp = res.patient;
+        setRemotePatient({
+          ...sp,
+          id: sp.id || targetId,
+          patientUserId: targetId,
+          medications: sp.medications || [],
+          logs: sp.logs || [],
+          healthRecords: sp.healthRecords || [],
+          messages: sp.messages || [],
+          notifications: sp.notifications || [],
+          appointmentHistory: sp.appointmentHistory || [],
+          records: sp.records || {},
+          allergies: sp.allergies || "",
+          healthShares: [
+            {
+              doctorId: data?.doctor?.id || "self",
+              categories: res.permissions || {},
+              ongoing: true,
+            },
+          ],
+        });
+      }
+      if (apptsRes?.appointments) {
+        setServerAppts(apptsRes.appointments.filter((a) => a.user_id === targetId));
+      }
+    }).finally(() => {
+      if (active) setLoadingDetail(false);
+    });
+    return () => { active = false; };
+  }, [targetId, data?.doctor?.id]);
+
+  const patient = remotePatient || initialPatient;
+
+  useEffect(() => {
+    setVisitDate(patient?.nextVisit?.date || "");
+    setVisitTime(patient?.nextVisit?.time || "");
+    setVisitType(patient?.nextVisit?.type || "Follow-up");
+  }, [patient?.id, patient?.nextVisit?.date, patient?.nextVisit?.time, patient?.nextVisit?.type]);
+
+  if (loadingDetail && !patient) {
+    return (
+      <div className="py-12 text-center text-[14px]" style={{ color: COLORS.inkSoft }}>
+        Loading patient clinical chart…
+      </div>
+    );
+  }
 
   if (!patient) {
     return (
@@ -371,22 +442,37 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
     );
   }
 
-  const updatePatient = async (pid, updater) => { const patients = data.patients.map((p) => (p.id === pid ? updater(p) : p)); await setData({ ...data, patients }); };
+  const updatePatient = async (pid, updater) => {
+    if (remotePatient) {
+      setRemotePatient((prev) => (prev ? updater(prev) : prev));
+    }
+    if ((data.patients || []).some((p) => p.id === pid || p.id === patient.id)) {
+      const patients = data.patients.map((p) => (p.id === pid || p.id === patient.id ? updater(p) : p));
+      await setData({ ...data, patients });
+    }
+  };
+
+  const remoteTargetId = patient.patientUserId || targetId || patient.id;
 
   const saveMed = async (med) => {
     const isNew = !med.id;
-    if (isConnected() && (patient.patientUserId || patient.id)) {
+    let savedMed = med;
+    if (isConnected() && remoteTargetId) {
       try {
-        await doctorPrescribeMedication(patient.patientUserId || patient.id, med);
+        const res = isNew
+          ? await doctorPrescribeMedication(remoteTargetId, med)
+          : await doctorUpdatePrescription(remoteTargetId, med.id, med);
+        if (res?.medication) savedMed = res.medication;
         toast(`Prescription saved to clinic server for ${patient.name}`);
       } catch (err) {
         toast(err.message || "Could not save prescription to clinic server", "warning");
+        return;
       }
     }
     await updatePatient(patient.id, (p) => {
       let medications;
-      if (med.id) medications = p.medications.map((m) => (m.id === med.id ? med : m));
-      else medications = [...p.medications, { ...med, id: uid() }];
+      if (!isNew) medications = (p.medications || []).map((m) => (m.id === med.id ? savedMed : m));
+      else medications = [...(p.medications || []), { ...savedMed, id: savedMed.id || uid() }];
       return { ...p, medications };
     });
     setShowForm(false); setEditing(null);
@@ -394,8 +480,36 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
       toast(isNew ? `${med.name} prescribed for ${patient.name}` : `${med.name} updated`);
     }
   };
-  const removeMed = async (med) => { await updatePatient(patient.id, (p) => ({ ...p, medications: p.medications.filter((m) => m.id !== med.id) })); toast(`${med.name} removed from prescriptions`, "warning"); };
-  const toggleActive = async (med) => { await updatePatient(patient.id, (p) => ({ ...p, medications: p.medications.map((m) => (m.id === med.id ? { ...m, active: !m.active } : m)) })); toast(med.active ? `${med.name} paused` : `${med.name} resumed`); };
+
+  const removeMed = async (med) => {
+    if (isConnected() && remoteTargetId) {
+      try {
+        await doctorDeletePrescription(remoteTargetId, med.id);
+      } catch (err) {
+        toast(err.message || "Could not delete prescription on clinic server", "warning");
+        return;
+      }
+    }
+    await updatePatient(patient.id, (p) => ({ ...p, medications: (p.medications || []).filter((m) => m.id !== med.id) }));
+    toast(`${med.name} removed from prescriptions`, "warning");
+  };
+
+  const toggleActive = async (med) => {
+    if (isConnected() && remoteTargetId) {
+      try {
+        await doctorUpdatePrescription(remoteTargetId, med.id, { active: !med.active });
+      } catch (err) {
+        toast(err.message || "Could not update prescription status", "warning");
+        return;
+      }
+    }
+    await updatePatient(patient.id, (p) => ({
+      ...p,
+      medications: (p.medications || []).map((m) => (m.id === med.id ? { ...m, active: !m.active } : m)),
+    }));
+    toast(med.active ? `${med.name} paused` : `${med.name} resumed`);
+  };
+
   const saveVisit = async () => {
     await updatePatient(patient.id, (p) => ({
       ...p,
@@ -403,7 +517,21 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
     }));
     toast(visitDate && visitTime ? `Next visit set for ${fmtDate(visitDate)}` : "Visit date cleared");
   };
+
   const completeVisit = async () => {
+    const noteText = consultNote.trim() || "Visit completed.";
+    if (isConnected() && serverAppts.length > 0) {
+      const targetAppt = serverAppts.find((a) => a.status === "confirmed") || serverAppts[0];
+      if (targetAppt) {
+        try {
+          await updateAppointment(targetAppt.id, { status: "completed", notes: noteText });
+          setServerAppts((prev) => prev.map((a) => (a.id === targetAppt.id ? { ...a, status: "completed", consultation_notes: noteText } : a)));
+        } catch (err) {
+          toast(err.message || "Could not update appointment on clinic server", "warning");
+          return;
+        }
+      }
+    }
     const entry = {
       id: uid(),
       date: visitDate || todayISO(),
@@ -411,7 +539,7 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
       doctorName: data.doctor.name,
       type: visitType || "Follow-up",
       status: "Completed",
-      notes: consultNote.trim() || "Visit completed.",
+      notes: noteText,
     };
     await updatePatient(patient.id, (p) => ({
       ...p,
@@ -433,7 +561,7 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
       <Heading size={28}>{patient.name}</Heading>
       <p className="text-[14px] mt-1 mb-6" style={{ color: COLORS.inkSoft }}>Age {patient.age} · {patient.conditions} · Allergies: {patient.allergies}</p>
 
-      <div className="grid grid-cols-3 gap-3 mb-6">
+      <div className="grid grid-cols-1 min-[380px]:grid-cols-3 gap-3 mb-6">
         <StatTile label="Adherence (7d)" value={`${computeAdherence(patient.logs, 7)}%`} />
         <StatTile label="Active meds" value={patient.medications.filter((m) => m.active).length} />
         <StatTile label="Missed days (30d)" value={missedDaysCount(patient.logs, 30)} accent={missedDaysCount(patient.logs, 30) ? COLORS.amber : undefined} />
@@ -520,22 +648,83 @@ export function DoctorPatientDetail({ data, setData, patient, onBack }) {
 export function DoctorAvailability({ data, setData }) {
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
-  const slots = [...data.availability].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
-  const duplicate = date && time && data.availability.some((s) => s.date === date && s.time === time);
+  const [serverSlots, setServerSlots] = useState(null);
+  const [serverAppts, setServerAppts] = useState([]);
+
+  const loadSlots = () => {
+    if (!isConnected()) return;
+    Promise.all([
+      fetchAvailability().catch(() => null),
+      fetchDoctorAppointments().catch(() => null),
+    ]).then(([availRes, apptRes]) => {
+      if (availRes?.slots) {
+        setServerSlots(
+          availRes.slots.map((s) => ({
+            id: s.id,
+            date: s.slot_date,
+            time: s.slot_time,
+            booked: Boolean(s.booked),
+            appointmentId: s.appointment_id,
+            patientId: null,
+            remote: true,
+          }))
+        );
+      }
+      if (apptRes?.appointments) setServerAppts(apptRes.appointments);
+    });
+  };
+
+  useEffect(() => {
+    loadSlots();
+  }, []);
+
+  const slotsSource = serverSlots !== null ? serverSlots : (data.availability || []);
+  const slots = [...slotsSource].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const duplicate = date && time && slotsSource.some((s) => s.date === date && s.time === time);
   const isPast = date && date < todayISO();
 
   const addSlot = async () => {
     if (!date || !time || duplicate || isPast) return;
-    await setData({ ...data, availability: [...data.availability, { id: uid(), date, time, booked: false, patientId: null }] });
+    if (isConnected()) {
+      try {
+        await createAvailabilitySlot({ date, time });
+        loadSlots();
+      } catch (err) {
+        toast(err.message || "Could not add availability slot", "warning");
+        return;
+      }
+    } else {
+      await setData({ ...data, availability: [...(data.availability || []), { id: uid(), date, time, booked: false, patientId: null }] });
+    }
     toast(`Open slot added for ${fmtDate(date)} at ${to12h(time)}`);
     setDate(""); setTime("");
   };
+
   const removeSlot = async (id) => {
-    const slot = data.availability.find((s) => s.id === id);
-    await setData({ ...data, availability: data.availability.filter((s) => s.id !== id) });
+    const slot = slotsSource.find((s) => s.id === id);
+    if (isConnected()) {
+      try {
+        await deleteAvailabilitySlot(id);
+        loadSlots();
+      } catch (err) {
+        toast(err.message || "Could not remove slot", "warning");
+        return;
+      }
+    } else {
+      await setData({ ...data, availability: (data.availability || []).filter((s) => s.id !== id) });
+    }
     toast(`Slot removed (${fmtDate(slot.date)} ${to12h(slot.time)})`, "warning");
   };
-  const patientName = (pid) => data.patients.find((p) => p.id === pid)?.name || "—";
+
+  const patientName = (slot) => {
+    if (slot.appointmentId) {
+      const a = serverAppts.find((x) => x.id === slot.appointmentId);
+      if (a?.patient_name) return a.patient_name;
+    }
+    const apptMatch = serverAppts.find((x) => x.visit_date === slot.date && x.visit_time === slot.time && x.status === "confirmed");
+    if (apptMatch?.patient_name) return apptMatch.patient_name;
+    return data.patients?.find((p) => p.id === slot.patientId)?.name || "Booked";
+  };
 
   return (
     <div>
@@ -564,7 +753,7 @@ export function DoctorAvailability({ data, setData }) {
                   <td className="px-4 py-2.5">{fmtDate(s.date)}</td>
                   <td className="px-4 py-2.5">{to12h(s.time)}</td>
                   <td className="px-4 py-2.5"><span className="text-[12px] font-medium px-2 py-1 rounded-full" style={s.booked ? { background: COLORS.warningSoft, color: COLORS.amber } : { background: COLORS.successSoft, color: COLORS.success }}>{s.booked ? "Booked" : "Free"}</span></td>
-                  <td className="px-4 py-2.5">{s.booked ? patientName(s.patientId) : "—"}</td>
+                  <td className="px-4 py-2.5">{s.booked ? patientName(s) : "—"}</td>
                   <td className="px-4 py-2.5">{!s.booked && <ConfirmButton onConfirm={() => removeSlot(s.id)} icon={Trash2} label={`Remove ${fmtDate(s.date)} ${to12h(s.time)} slot`} confirmLabel="Remove" />}</td>
                 </tr>
               ))}

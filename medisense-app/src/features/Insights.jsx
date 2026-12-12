@@ -216,7 +216,7 @@ function buildReportHtml({ patient, doctor, range, sections, stats, trends, aiSu
 <style>
   * { box-sizing: border-box; }
   body { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; color: #1C1C1E; margin: 0; padding: 40px 48px; }
-  .brand { font-size: 13px; font-weight: 700; color: #0A84FF; letter-spacing: 0.02em; text-transform: uppercase; }
+  .brand { font-size: 13px; font-weight: 700; color: #0D7377; letter-spacing: 0.02em; text-transform: uppercase; }
   h1 { font-size: 22px; margin: 4px 0 2px; }
   .meta { color: #6E6E73; font-size: 13px; margin-bottom: 24px; }
   h2 { font-size: 15px; margin: 22px 0 8px; padding-bottom: 6px; border-bottom: 1px solid #E5E5EA; }

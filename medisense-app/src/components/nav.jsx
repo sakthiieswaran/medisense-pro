@@ -111,7 +111,7 @@ export function Sidebar({ role, user, activeId, onSelect, onLogout, onSearch }) 
 
   return (
     <aside
-      className="hidden md:flex flex-col w-[252px] flex-shrink-0 h-screen sticky top-0 px-4 py-5 border-r select-none"
+      className="hidden md:flex flex-col md:w-[216px] lg:w-[252px] flex-shrink-0 h-screen sticky top-0 md:px-3 lg:px-4 py-5 border-r select-none"
       style={{ borderColor: COLORS.hair, background: COLORS.card }}
     >
       {/* Brand Header */}

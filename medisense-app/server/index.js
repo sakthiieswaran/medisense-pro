@@ -35,6 +35,7 @@ import {
 } from "./db.js";
 import { validateConfig, publicHealthConfig } from "./config.js";
 import { createMailer } from "./mailer.js";
+import { seedDevDemoAccounts } from "./demoSeed.js";
 import { registerAIRoutes } from "./aiProxy.js";
 import { analyzeMedications } from "./interactions.js";
 
@@ -170,104 +171,6 @@ function publicUser(row) {
   };
 }
 
-function seedDevDemoAccounts(db) {
-  const now = new Date().toISOString();
-  const demoUsers = [
-    {
-      id: "demo-patient-alex",
-      name: "Alex Johnson",
-      email: "alex@medisense.demo",
-      role: "patient",
-    },
-    {
-      id: "demo-doctor-chen",
-      name: "Dr. Sarah Chen",
-      email: "dr.chen@medisense.demo",
-      role: "doctor",
-    },
-    {
-      id: "demo-caregiver-priya",
-      name: "Priya Johnson",
-      email: "priya.caregiver@medisense.demo",
-      role: "caregiver",
-    },
-  ];
-
-  const passwordHash = bcrypt.hashSync("demo1234", 10);
-  const insertUser = db.prepare(`
-    INSERT OR IGNORE INTO users (id, name, email, password_hash, role, email_verified, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-  `);
-  const insertConsent = db.prepare(`
-    INSERT OR IGNORE INTO consent_records (id, user_id, consent_type, policy_version, granted, granted_at)
-    VALUES (?, ?, 'privacy_and_health_processing', '1.0', 1, ?)
-  `);
-
-  runTransaction(db, () => {
-    for (const u of demoUsers) {
-      insertUser.run(u.id, u.name, u.email, passwordHash, u.role, now, now);
-      insertConsent.run(`consent-seed-${u.id}`, u.id, now);
-    }
-    db.prepare(`
-      INSERT OR IGNORE INTO caregiver_relationships
-        (id, patient_user_id, caregiver_email, caregiver_user_id, caregiver_name, relationship_role, status, permissions_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-    `).run(
-      "demo-caregiver-rel-1",
-      "demo-patient-alex",
-      "priya.caregiver@medisense.demo",
-      "demo-caregiver-priya",
-      "Priya Johnson",
-      "Family Caregiver (Spouse)",
-      JSON.stringify({
-        medications: true,
-        vitals: true,
-        glucose: true,
-        activity: false,
-        sleep: false,
-        nutrition: false,
-        records: false,
-      }),
-      now,
-      now
-    );
-    db.prepare(`
-      INSERT OR IGNORE INTO doctor_profiles
-        (id, user_id, name, specialty, email, phone, clinic, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      "doc1",
-      "demo-doctor-chen",
-      "Dr. Sarah Chen",
-      "Primary care / Endocrinology",
-      "dr.chen@medisense.demo",
-      "+1 555-0188",
-      "MediSense Clinic — Suite 4B",
-      now
-    );
-    db.prepare(`
-      INSERT OR IGNORE INTO doctor_patient_relationships
-        (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
-      VALUES (?, ?, ?, 'active', ?, ?, ?)
-    `).run(
-      "demo-doc-rel-1",
-      "demo-doctor-chen",
-      "demo-patient-alex",
-      JSON.stringify({
-        medications: true,
-        vitals: true,
-        glucose: true,
-        activity: true,
-        sleep: true,
-        nutrition: true,
-        records: true,
-      }),
-      now,
-      now
-    );
-  });
-}
-
 /**
  * Filters a patient state object strictly on the server according to caregiver
  * or doctor permissions so unauthorized health categories never cross the wire.
@@ -296,8 +199,17 @@ export function filterPatientForPermissions(patientObj, permissions = {}) {
     }));
     out.logs = patientObj.logs || [];
     out.notifications = (patientObj.notifications || []).filter(
-      (n) => n.category === "medication" || n.type === "missed"
+      (n) => n.category === "medication" || n.type === "missed" || n.category === "appointment"
     );
+  } else if (permissions.appointments !== false && Array.isArray(patientObj.notifications)) {
+    out.notifications = patientObj.notifications.filter((n) => n.category === "appointment");
+  }
+
+  if (permissions.appointments !== false) {
+    if (patientObj.nextVisit) out.nextVisit = patientObj.nextVisit;
+    if (Array.isArray(patientObj.appointmentHistory)) {
+      out.appointmentHistory = patientObj.appointmentHistory.slice(0, 6);
+    }
   }
 
   if (permissions.vitals || permissions.glucose) {
@@ -353,7 +265,7 @@ export function createApp(options = {}) {
   const mailer = options.mailer || createMailer(config.smtp, config.resend);
 
   if (config.enableDemoAccounts) {
-    seedDevDemoAccounts(db);
+    seedDevDemoAccounts(db, uploadsDir);
   }
 
   const vapid = loadOrCreateVapidKeys(dataDir, config);
@@ -445,10 +357,36 @@ export function createApp(options = {}) {
     limits: { fileSize: MAX_UPLOAD_BYTES },
   });
 
-  function signToken(user) {
+  function buildSessionPolicy(absExpiresAt = Date.now() + config.sessionAbsoluteLifetimeMs) {
+    return {
+      idleTimeoutMs: config.sessionIdleTimeoutMs,
+      absoluteLifetimeMs: config.sessionAbsoluteLifetimeMs,
+      absoluteExpiresAt: absExpiresAt,
+    };
+  }
+
+  function signToken(user, req = null) {
     const jti = crypto.randomUUID();
+    const sid = crypto.randomUUID();
+    const sv = Number(user.session_version || 1);
+    const nowMs = Date.now();
+    const absExpiresAt = nowMs + config.sessionAbsoluteLifetimeMs;
+    db.prepare(`
+      INSERT INTO user_sessions (sid, user_id, session_version, created_at, last_activity_at, expires_at, revoked_at, user_agent, ip_address)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `).run(
+      sid,
+      user.id,
+      sv,
+      nowMs,
+      nowMs,
+      absExpiresAt,
+      req ? String(req.headers["user-agent"] || "").slice(0, 255) : null,
+      req?.ip || null
+    );
+    db.prepare("DELETE FROM user_sessions WHERE expires_at < ?").run(nowMs - 86400000);
     return jwt.sign(
-      { sub: user.id, role: user.role, jti },
+      { sub: user.id, role: user.role, jti, sv, sid },
       jwtSecret,
       { expiresIn: jwtExpiry, algorithm: "HS256" }
     );
@@ -465,20 +403,42 @@ export function createApp(options = {}) {
   function requireAuth(req, res, next) {
     const header = req.headers.authorization || "";
     const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-    if (!token) return res.status(401).json({ error: "Missing or invalid Authorization header" });
+    if (!token) return res.status(401).json({ error: "Missing or invalid Authorization header", code: "NO_TOKEN" });
     try {
       const payload = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] });
       if (payload.jti) {
         const revoked = db.prepare("SELECT jti FROM revoked_tokens WHERE jti = ?").get(payload.jti);
-        if (revoked) return res.status(401).json({ error: "Session has been logged out" });
+        if (revoked) return res.status(401).json({ error: "Session has been logged out", code: "SESSION_REVOKED" });
       }
       const user = toPlain(db.prepare("SELECT * FROM users WHERE id = ?").get(payload.sub));
-      if (!user) return res.status(401).json({ error: "Invalid or expired session" });
+      if (!user) return res.status(401).json({ error: "Invalid or expired session", code: "INVALID_SESSION" });
+      if (Number(payload.sv || 1) !== Number(user.session_version || 1)) {
+        return res.status(401).json({ error: "Session invalidated. Please sign in again.", code: "SESSION_REVOKED" });
+      }
+      if (payload.sid) {
+        const nowMs = Date.now();
+        const sess = toPlain(
+          db.prepare("SELECT * FROM user_sessions WHERE sid = ? AND user_id = ?").get(payload.sid, user.id)
+        );
+        if (!sess || sess.revoked_at != null) {
+          return res.status(401).json({ error: "Session has been logged out or revoked.", code: "SESSION_REVOKED" });
+        }
+        if (nowMs > Number(sess.expires_at)) {
+          db.prepare("UPDATE user_sessions SET revoked_at = ? WHERE sid = ?").run(nowMs, sess.sid);
+          return res.status(401).json({ error: "Your 12-hour session has expired. Please sign in again.", code: "SESSION_EXPIRED" });
+        }
+        if (nowMs - Number(sess.last_activity_at) > config.sessionIdleTimeoutMs) {
+          db.prepare("UPDATE user_sessions SET revoked_at = ? WHERE sid = ?").run(nowMs, sess.sid);
+          return res.status(401).json({ error: "Your session expired due to inactivity. Please sign in again.", code: "SESSION_IDLE_TIMEOUT" });
+        }
+        db.prepare("UPDATE user_sessions SET last_activity_at = ? WHERE sid = ?").run(nowMs, sess.sid);
+        req.sessionRecord = { ...sess, last_activity_at: nowMs };
+      }
       req.user = user;
       req.tokenPayload = payload;
       next();
     } catch {
-      return res.status(401).json({ error: "Invalid or expired session" });
+      return res.status(401).json({ error: "Invalid or expired session", code: "SESSION_EXPIRED" });
     }
   }
 
@@ -594,10 +554,16 @@ export function createApp(options = {}) {
 
       let verificationEmailSent = false;
       if (mailer.isConfigured) {
+        const reqOrigin = req.headers.origin;
+        const originBase = (reqOrigin && allowedOrigins.includes(reqOrigin)) ? reqOrigin : allowedOrigins?.[0];
+        const verifyUrl = originBase
+          ? `${String(originBase).replace(/\/+$/, "")}/?verifyToken=${encodeURIComponent(rawVerifyToken)}`
+          : undefined;
         const mailResult = await mailer.sendVerificationEmail({
           to: normalizedEmail,
           name: name.trim(),
           token: rawVerifyToken,
+          verifyUrl,
         });
         verificationEmailSent = Boolean(mailResult?.sent);
       } else if (!config.isProd) {
@@ -605,7 +571,13 @@ export function createApp(options = {}) {
       }
 
       const user = toPlain(db.prepare("SELECT * FROM users WHERE id = ?").get(id));
-      const payload = { token: signToken(user), user: publicUser(user), verificationEmailSent };
+      const token = signToken(user, req);
+      const payload = {
+        token,
+        user: publicUser(user),
+        verificationEmailSent,
+        sessionPolicy: buildSessionPolicy(),
+      };
       if (!config.isProd && config.returnDevTokens) {
         payload.devVerificationToken = rawVerifyToken;
       }
@@ -637,21 +609,32 @@ export function createApp(options = {}) {
       }
 
       logAudit(db, { userId: user.id, action: "LOGIN_SUCCESS", resourceType: "auth", resourceId: user.id, ip: req.ip });
-      return res.json({ token: signToken(user), user: publicUser(user) });
+      return res.json({
+        token: signToken(user, req),
+        user: publicUser(user),
+        sessionPolicy: buildSessionPolicy(),
+      });
     }
   );
 
   app.post("/api/auth/logout", requireAuth, (req, res) => {
     const jti = req.tokenPayload?.jti;
+    const sid = req.tokenPayload?.sid;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const expIso = req.tokenPayload?.exp
       ? new Date(req.tokenPayload.exp * 1000).toISOString()
-      : new Date(Date.now() + 86400000).toISOString();
+      : new Date(nowMs + 86400000).toISOString();
     if (jti) {
       db.prepare(`
         INSERT OR IGNORE INTO revoked_tokens (jti, user_id, expires_at, revoked_at)
         VALUES (?, ?, ?, ?)
-      `).run(jti, req.user.id, expIso, new Date().toISOString());
+      `).run(jti, req.user.id, expIso, nowIso);
     }
+    if (sid) {
+      db.prepare("UPDATE user_sessions SET revoked_at = ? WHERE sid = ? AND user_id = ?").run(nowMs, sid, req.user.id);
+    }
+    db.prepare("DELETE FROM revoked_tokens WHERE expires_at < ?").run(nowIso);
     logAudit(db, { userId: req.user.id, action: "LOGOUT", resourceType: "auth", ip: req.ip });
     res.json({ ok: true });
   });
@@ -698,7 +681,9 @@ export function createApp(options = {}) {
         devToken = crypto.randomInt(100000, 1000000).toString();
         const hash = sha256Hex(devToken);
         const expires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-        db.prepare("UPDATE users SET reset_token_hash = ?, reset_token_expires_at = ?, updated_at = ? WHERE id = ?").run(
+        db.prepare(
+          "UPDATE users SET reset_token_hash = ?, reset_token_expires_at = ?, reset_attempts = 0, updated_at = ? WHERE id = ?"
+        ).run(
           hash,
           expires,
           new Date().toISOString(),
@@ -753,10 +738,71 @@ export function createApp(options = {}) {
   );
 
   app.post(
+    "/api/auth/verify-reset-otp",
+    authLimiter,
+    [
+      body("email").trim().isEmail().normalizeEmail().withMessage("Valid email is required."),
+      body("otp").optional().isString().matches(/^\d{6}$/).withMessage("Valid 6-digit verification code is required."),
+      body("token").optional().isString().matches(/^\d{6}$/).withMessage("Valid 6-digit verification code is required."),
+    ],
+    validateRequest,
+    (req, res) => {
+      const code = req.body.otp || req.body.token;
+      if (!code) {
+        return res.status(400).json({ error: "A 6-digit verification code is required." });
+      }
+      const nowIso = new Date().toISOString();
+      const candidate = toPlain(db.prepare("SELECT * FROM users WHERE email = ?").get(req.body.email.toLowerCase()));
+      if (!candidate || !candidate.reset_token_hash || !candidate.reset_token_expires_at || candidate.reset_token_expires_at < nowIso) {
+        return res.status(400).json({ error: "Verification code is invalid or has expired." });
+      }
+      const currentAttempts = Number(candidate.reset_attempts || 0);
+      if (currentAttempts >= 5) {
+        db.prepare("UPDATE users SET reset_token_hash = NULL, reset_token_expires_at = NULL, reset_verified_at = NULL, updated_at = ? WHERE id = ?").run(
+          nowIso,
+          candidate.id
+        );
+        return res.status(429).json({ error: "Too many invalid verification attempts. Please request a new code." });
+      }
+      const hashBuf = Buffer.from(sha256Hex(code), "hex");
+      const storedBuf = Buffer.from(candidate.reset_token_hash, "hex");
+      const match = hashBuf.length === storedBuf.length && crypto.timingSafeEqual(hashBuf, storedBuf);
+      if (!match) {
+        const nextAttempts = currentAttempts + 1;
+        if (nextAttempts >= 5) {
+          db.prepare(
+            "UPDATE users SET reset_attempts = ?, reset_token_hash = NULL, reset_token_expires_at = NULL, reset_verified_at = NULL, updated_at = ? WHERE id = ?"
+          ).run(nextAttempts, nowIso, candidate.id);
+          logAudit(db, { userId: candidate.id, action: "PASSWORD_RESET_LOCKED", resourceType: "auth", ip: req.ip });
+          return res.status(429).json({ error: "Too many invalid verification attempts. Please request a new code." });
+        }
+        db.prepare("UPDATE users SET reset_attempts = ?, updated_at = ? WHERE id = ?").run(nextAttempts, nowIso, candidate.id);
+        return res.status(400).json({ error: "Incorrect 6-digit verification code." });
+      }
+
+      const resetGrant = crypto.randomBytes(24).toString("hex");
+      const grantHash = sha256Hex(resetGrant);
+      const grantExpires = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const updated = db.prepare(`
+        UPDATE users
+        SET reset_token_hash = ?, reset_token_expires_at = ?, reset_verified_at = ?, reset_attempts = 0, updated_at = ?
+        WHERE id = ? AND reset_token_hash = ?
+      `).run(grantHash, grantExpires, nowIso, nowIso, candidate.id, candidate.reset_token_hash);
+
+      if (updated.changes !== 1) {
+        return res.status(409).json({ error: "Verification code was already consumed. Request a new code." });
+      }
+      logAudit(db, { userId: candidate.id, action: "PASSWORD_RESET_OTP_VERIFIED", resourceType: "auth", ip: req.ip });
+      return res.json({ ok: true, verified: true, resetGrant });
+    }
+  );
+
+  app.post(
     "/api/auth/reset-password",
     authLimiter,
     [
-      body("token").isString().isLength({ min: 6 }).withMessage("Valid reset token is required."),
+      body("email").optional().trim().isEmail().normalizeEmail().withMessage("Valid email is required."),
+      body("token").isString().isLength({ min: 6, max: 128 }).withMessage("Valid reset token is required."),
       body("newPassword")
         .isString()
         .isLength({ min: 8, max: 128 })
@@ -769,26 +815,76 @@ export function createApp(options = {}) {
     validateRequest,
     (req, res) => {
       const hash = sha256Hex(req.body.token);
-      const user = toPlain(db.prepare("SELECT * FROM users WHERE reset_token_hash = ?").get(hash));
-      if (!user || !user.reset_token_expires_at || user.reset_token_expires_at < new Date().toISOString()) {
-        return res.status(400).json({ error: "Reset code is invalid or has expired." });
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      let user = null;
+
+      if (req.body.email) {
+        const candidate = toPlain(db.prepare("SELECT * FROM users WHERE email = ?").get(req.body.email.toLowerCase()));
+        if (!candidate || !candidate.reset_token_hash || !candidate.reset_token_expires_at || candidate.reset_token_expires_at < nowIso) {
+          return res.status(400).json({ error: "Reset code is invalid or has expired." });
+        }
+        const currentAttempts = Number(candidate.reset_attempts || 0);
+        if (currentAttempts >= 5) {
+          db.prepare("UPDATE users SET reset_token_hash = NULL, reset_token_expires_at = NULL, reset_verified_at = NULL, updated_at = ? WHERE id = ?").run(
+            nowIso,
+            candidate.id
+          );
+          return res.status(429).json({ error: "Too many invalid reset attempts. Please request a new reset code." });
+        }
+        const hashBuf = Buffer.from(hash, "hex");
+        const storedBuf = Buffer.from(candidate.reset_token_hash, "hex");
+        const match = hashBuf.length === storedBuf.length && crypto.timingSafeEqual(hashBuf, storedBuf);
+        if (!match) {
+          const nextAttempts = currentAttempts + 1;
+          if (nextAttempts >= 5) {
+            db.prepare(
+              "UPDATE users SET reset_attempts = ?, reset_token_hash = NULL, reset_token_expires_at = NULL, reset_verified_at = NULL, updated_at = ? WHERE id = ?"
+            ).run(nextAttempts, nowIso, candidate.id);
+            logAudit(db, { userId: candidate.id, action: "PASSWORD_RESET_LOCKED", resourceType: "auth", ip: req.ip });
+            return res.status(429).json({ error: "Too many invalid reset attempts. Please request a new reset code." });
+          }
+          db.prepare("UPDATE users SET reset_attempts = ?, updated_at = ? WHERE id = ?").run(nextAttempts, nowIso, candidate.id);
+          return res.status(400).json({ error: "Reset code is invalid or has expired." });
+        }
+        user = candidate;
+      } else {
+        user = toPlain(db.prepare("SELECT * FROM users WHERE reset_token_hash = ?").get(hash));
+        if (!user || !user.reset_token_expires_at || user.reset_token_expires_at < nowIso || Number(user.reset_attempts || 0) >= 5) {
+          return res.status(400).json({ error: "Reset code is invalid or has expired." });
+        }
       }
+
       const newHash = bcrypt.hashSync(req.body.newPassword, SALT_ROUNDS);
-      const now = new Date().toISOString();
+      let updatedCount = 0;
       runTransaction(db, () => {
-        db.prepare("UPDATE users SET password_hash = ?, reset_token_hash = NULL, reset_token_expires_at = NULL, updated_at = ? WHERE id = ?").run(
-          newHash,
-          now,
-          user.id
-        );
+        const resUpdate = db.prepare(`
+          UPDATE users
+          SET password_hash = ?, reset_token_hash = NULL, reset_token_expires_at = NULL, reset_verified_at = NULL, reset_attempts = 0,
+              session_version = COALESCE(session_version, 1) + 1, updated_at = ?
+          WHERE id = ? AND reset_token_hash = ?
+        `).run(newHash, nowIso, user.id, user.reset_token_hash);
+        updatedCount = resUpdate.changes;
+        if (updatedCount === 1) {
+          db.prepare("UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").run(nowMs, user.id);
+        }
       });
+      if (updatedCount !== 1) {
+        return res.status(409).json({ error: "Reset code has already been used or superseded." });
+      }
       logAudit(db, { userId: user.id, action: "PASSWORD_RESET_COMPLETED", resourceType: "auth", ip: req.ip });
       res.json({ ok: true, message: "Password updated. You can now sign in with your new password." });
     }
   );
 
+  app.post("/api/auth/session/ping", requireAuth, (req, res) => {
+    const abs = req.sessionRecord?.expires_at ? Number(req.sessionRecord.expires_at) : Date.now() + config.sessionAbsoluteLifetimeMs;
+    res.json({ ok: true, sessionPolicy: buildSessionPolicy(abs) });
+  });
+
   app.get("/api/me", requireAuth, (req, res) => {
-    res.json({ user: publicUser(req.user) });
+    const abs = req.sessionRecord?.expires_at ? Number(req.sessionRecord.expires_at) : Date.now() + config.sessionAbsoluteLifetimeMs;
+    res.json({ user: publicUser(req.user), sessionPolicy: buildSessionPolicy(abs) });
   });
 
   app.delete(
@@ -854,6 +950,10 @@ export function createApp(options = {}) {
       documents: db.prepare("SELECT id, original_name, mime_type, size_bytes, category, sha256, created_at FROM documents WHERE user_id = ?").all(uid).map(toPlain),
       appointments: db.prepare("SELECT * FROM appointments WHERE user_id = ?").all(uid).map(toPlain),
       caregiverRelationships: db.prepare("SELECT id, caregiver_email, caregiver_name, relationship_role, status, permissions_json, created_at FROM caregiver_relationships WHERE patient_user_id = ?").all(uid).map(toPlain),
+      doctorRelationships: db.prepare("SELECT dpr.id, dpr.doctor_user_id, u.name AS doctor_name, u.email AS doctor_email, dpr.status, dpr.permissions_json, dpr.created_at FROM doctor_patient_relationships dpr LEFT JOIN users u ON u.id = dpr.doctor_user_id WHERE dpr.patient_user_id = ?").all(uid).map(toPlain),
+      messages: db.prepare("SELECT id, sender, body, sent_date, sent_time, is_read FROM messages WHERE thread_patient_id = ? OR user_id = ? ORDER BY sent_date ASC, sent_time ASC").all(uid, uid).map(toPlain),
+      notifications: db.prepare("SELECT * FROM notifications WHERE user_id = ?").all(uid).map(toPlain),
+      medicationSchedules: db.prepare("SELECT id, med_id, name, times_json, start_date, end_date, active FROM medications WHERE user_id = ?").all(uid).map(toPlain),
       consents: db.prepare("SELECT id, consent_type, policy_version, granted, granted_at, revoked_at FROM consent_records WHERE user_id = ?").all(uid).map(toPlain),
       auditLogs: db.prepare("SELECT id, action, resource_type, created_at FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 100").all(uid).map(toPlain),
       appState: parsedKv,
@@ -1601,6 +1701,182 @@ export function createApp(options = {}) {
     }
   );
 
+  app.patch(
+    "/api/doctor/patients/:patientId/prescriptions/:medId",
+    requireAuth,
+    requireRole("doctor"),
+    [
+      body("name").optional().trim().isLength({ min: 2, max: 120 }),
+      body("dosage").optional().trim().notEmpty(),
+      body("unit").optional().trim().isLength({ max: 30 }),
+      body("frequency").optional().trim().isLength({ max: 80 }),
+      body("times").optional().isArray(),
+      body("active").optional().isBoolean(),
+    ],
+    validateRequest,
+    (req, res) => {
+      const rel = toPlain(
+        db.prepare(`
+          SELECT * FROM doctor_patient_relationships
+          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
+        `).get(req.user.id, req.params.patientId)
+      );
+      if (!rel) return res.status(403).json({ error: "Access denied to modify prescriptions for this patient" });
+      const perms = JSON.parse(rel.permissions_json || "{}");
+      if (perms.medications === false) {
+        return res.status(403).json({ error: "Patient has restricted medication management permissions." });
+      }
+
+      const existing = toPlain(
+        db.prepare("SELECT * FROM medications WHERE user_id = ? AND (med_id = ? OR id = ?)").get(
+          req.params.patientId,
+          req.params.medId,
+          req.params.medId
+        )
+      );
+      if (!existing) return res.status(404).json({ error: "Prescription not found." });
+
+      const now = new Date().toISOString();
+      const bodyTimes = Array.isArray(req.body.times) ? req.body.times : JSON.parse(existing.times_json || "[\"08:00\"]");
+      const updatedMed = {
+        id: existing.med_id,
+        name: req.body.name !== undefined ? req.body.name.trim() : existing.name,
+        genericName: req.body.genericName !== undefined ? (req.body.genericName?.trim() || null) : existing.generic_name,
+        dosage: req.body.dosage !== undefined ? String(req.body.dosage).trim() : existing.dosage,
+        unit: req.body.unit !== undefined ? req.body.unit : existing.unit,
+        frequency: req.body.frequency !== undefined ? req.body.frequency : existing.frequency,
+        timesPerDay: req.body.timesPerDay !== undefined ? Number(req.body.timesPerDay) : (bodyTimes.length || existing.times_per_day || 1),
+        times: bodyTimes,
+        startDate: req.body.startDate !== undefined ? req.body.startDate : existing.start_date,
+        endDate: req.body.endDate !== undefined ? (req.body.endDate || "") : (existing.end_date || ""),
+        withFood: req.body.withFood !== undefined ? Boolean(req.body.withFood) : Boolean(existing.with_food),
+        instructions: req.body.instructions !== undefined ? req.body.instructions : (existing.instructions || ""),
+        notes: req.body.notes !== undefined ? req.body.notes : (existing.notes || ""),
+        active: req.body.active !== undefined ? Boolean(req.body.active) : Boolean(existing.active),
+        source: existing.source || "doctor",
+      };
+
+      runTransaction(db, () => {
+        db.prepare(`
+          UPDATE medications
+          SET name = ?, generic_name = ?, dosage = ?, unit = ?, frequency = ?, times_per_day = ?,
+              times_json = ?, start_date = ?, end_date = ?, with_food = ?, instructions = ?, notes = ?, active = ?, updated_at = ?
+          WHERE id = ?
+        `).run(
+          updatedMed.name,
+          updatedMed.genericName,
+          updatedMed.dosage,
+          updatedMed.unit,
+          updatedMed.frequency,
+          updatedMed.timesPerDay,
+          JSON.stringify(updatedMed.times),
+          updatedMed.startDate,
+          updatedMed.endDate || null,
+          updatedMed.withFood ? 1 : 0,
+          updatedMed.instructions,
+          updatedMed.notes,
+          updatedMed.active ? 1 : 0,
+          now,
+          existing.id
+        );
+
+        const kv = db.prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(req.params.patientId);
+        if (kv?.value) {
+          try {
+            const state = JSON.parse(kv.value);
+            if (state?.patients?.[0]) {
+              const list = state.patients[0].medications || [];
+              const idx = list.findIndex((m) => m.id === existing.med_id || m.id === req.params.medId);
+              if (idx >= 0) {
+                list[idx] = { ...list[idx], ...updatedMed };
+              } else {
+                list.push(updatedMed);
+              }
+              state.patients[0].medications = list;
+              db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+                JSON.stringify(state),
+                now,
+                req.params.patientId
+              );
+            }
+          } catch {}
+        }
+      });
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: "PRESCRIPTION_UPDATED",
+        resourceType: "medication",
+        resourceId: existing.med_id,
+        ip: req.ip,
+        metadata: { patientUserId: req.params.patientId, active: updatedMed.active },
+      });
+
+      res.json({ ok: true, medication: updatedMed });
+    }
+  );
+
+  app.delete(
+    "/api/doctor/patients/:patientId/prescriptions/:medId",
+    requireAuth,
+    requireRole("doctor"),
+    (req, res) => {
+      const rel = toPlain(
+        db.prepare(`
+          SELECT * FROM doctor_patient_relationships
+          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
+        `).get(req.user.id, req.params.patientId)
+      );
+      if (!rel) return res.status(403).json({ error: "Access denied to remove prescriptions for this patient" });
+      const perms = JSON.parse(rel.permissions_json || "{}");
+      if (perms.medications === false) {
+        return res.status(403).json({ error: "Patient has restricted medication management permissions." });
+      }
+
+      const existing = toPlain(
+        db.prepare("SELECT * FROM medications WHERE user_id = ? AND (med_id = ? OR id = ?)").get(
+          req.params.patientId,
+          req.params.medId,
+          req.params.medId
+        )
+      );
+      if (!existing) return res.status(404).json({ error: "Prescription not found." });
+
+      const now = new Date().toISOString();
+      runTransaction(db, () => {
+        db.prepare("DELETE FROM medications WHERE id = ?").run(existing.id);
+
+        const kv = db.prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(req.params.patientId);
+        if (kv?.value) {
+          try {
+            const state = JSON.parse(kv.value);
+            if (state?.patients?.[0]) {
+              state.patients[0].medications = (state.patients[0].medications || []).filter(
+                (m) => m.id !== existing.med_id && m.id !== req.params.medId
+              );
+              db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+                JSON.stringify(state),
+                now,
+                req.params.patientId
+              );
+            }
+          } catch {}
+        }
+      });
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: "PRESCRIPTION_DELETED",
+        resourceType: "medication",
+        resourceId: existing.med_id,
+        ip: req.ip,
+        metadata: { patientUserId: req.params.patientId, medicationName: existing.name },
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
   app.get("/api/doctor/appointments", requireAuth, requireRole("doctor"), (req, res) => {
     const docProf = toPlain(db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
     const docId = docProf?.id || req.user.id;
@@ -1638,29 +1914,203 @@ export function createApp(options = {}) {
     res.json({ profile });
   });
 
-  app.put("/api/doctor/profile", requireAuth, requireRole("doctor"), (req, res) => {
-    const { name, specialty, phone, clinic } = req.body || {};
-    const now = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(user_id) DO UPDATE SET
-        name=COALESCE(excluded.name, name),
-        specialty=COALESCE(excluded.specialty, specialty),
-        phone=COALESCE(excluded.phone, phone),
-        clinic=COALESCE(excluded.clinic, clinic)
-    `).run(
-      crypto.randomUUID(),
-      req.user.id,
-      name || req.user.name,
-      specialty || "Primary Care",
-      req.user.email,
-      phone || null,
-      clinic || "MediSense Clinic",
-      now
+  app.put(
+    "/api/doctor/profile",
+    requireAuth,
+    requireRole("doctor"),
+    [
+      body("name").optional().trim().isLength({ min: 2, max: 120 }).withMessage("Name must be 2-120 characters."),
+      body("specialty").optional().trim().isLength({ min: 2, max: 120 }).withMessage("Specialty must be 2-120 characters."),
+      body("phone").optional({ nullable: true }).trim().isLength({ max: 40 }),
+      body("clinic").optional().trim().isLength({ min: 2, max: 160 }),
+    ],
+    validateRequest,
+    (req, res) => {
+      const { name, specialty, phone, clinic } = req.body || {};
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          name=COALESCE(excluded.name, name),
+          specialty=COALESCE(excluded.specialty, specialty),
+          phone=COALESCE(excluded.phone, phone),
+          clinic=COALESCE(excluded.clinic, clinic)
+      `).run(
+        crypto.randomUUID(),
+        req.user.id,
+        name || req.user.name,
+        specialty || "Primary Care",
+        req.user.email,
+        phone || null,
+        clinic || "MediSense Clinic",
+        now
+      );
+      const updated = toPlain(db.prepare("SELECT * FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
+      res.json({ profile: updated });
+    }
+  );
+
+  app.get("/api/doctors", requireAuth, (req, res) => {
+    const doctors = db
+      .prepare(`
+        SELECT dp.id, dp.user_id AS userId, dp.name, dp.specialty, dp.email, dp.phone, dp.clinic
+        FROM doctor_profiles dp
+        JOIN users u ON u.id = dp.user_id
+        WHERE u.role = 'doctor'
+        ORDER BY dp.name ASC
+      `)
+      .all()
+      .map(toPlain);
+    res.json({ doctors });
+  });
+
+  app.get("/api/availability", requireAuth, (req, res) => {
+    let targetDocUserId = req.query.doctorId ? String(req.query.doctorId) : null;
+    if (!targetDocUserId && req.user.role === "doctor") {
+      targetDocUserId = req.user.id;
+    }
+    if (targetDocUserId) {
+      const docProf = toPlain(db.prepare("SELECT user_id FROM doctor_profiles WHERE id = ?").get(targetDocUserId));
+      if (docProf?.user_id) targetDocUserId = docProf.user_id;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    let slots;
+    if (targetDocUserId) {
+      slots = db
+        .prepare(`
+          SELECT da.*, dp.name AS doctor_name, dp.specialty AS doctor_specialty, dp.clinic AS doctor_clinic
+          FROM doctor_availability da
+          LEFT JOIN doctor_profiles dp ON dp.user_id = da.doctor_user_id
+          WHERE da.doctor_user_id = ? AND da.slot_date >= ?
+          ORDER BY da.slot_date ASC, da.slot_time ASC
+        `)
+        .all(targetDocUserId, today)
+        .map(toPlain);
+    } else {
+      slots = db
+        .prepare(`
+          SELECT da.*, dp.name AS doctor_name, dp.specialty AS doctor_specialty, dp.clinic AS doctor_clinic
+          FROM doctor_availability da
+          LEFT JOIN doctor_profiles dp ON dp.user_id = da.doctor_user_id
+          WHERE da.booked = 0 AND da.slot_date >= ?
+          ORDER BY da.slot_date ASC, da.slot_time ASC
+        `)
+        .all(today)
+        .map(toPlain);
+    }
+    res.json({ slots });
+  });
+
+  app.post(
+    "/api/doctor/availability",
+    requireAuth,
+    requireRole("doctor"),
+    [
+      body("date").isISO8601().withMessage("Valid slot date is required (YYYY-MM-DD)."),
+      body("time").matches(/^([01]\d|2[0-3]):([0-5]\d)$/).withMessage("Valid slot time is required (HH:MM)."),
+    ],
+    validateRequest,
+    (req, res) => {
+      const slotDate = String(req.body.date).slice(0, 10);
+      const slotTime = req.body.time;
+      const existing = toPlain(
+        db.prepare("SELECT id FROM doctor_availability WHERE doctor_user_id = ? AND slot_date = ? AND slot_time = ?").get(
+          req.user.id,
+          slotDate,
+          slotTime
+        )
+      );
+      if (existing) {
+        return res.status(409).json({ error: "An availability slot already exists at that date and time." });
+      }
+      const docProf = toPlain(db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      db.prepare(`
+        INSERT INTO doctor_availability (id, doctor_user_id, doctor_profile_id, slot_date, slot_time, booked, patient_user_id, appointment_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)
+      `).run(id, req.user.id, docProf?.id || null, slotDate, slotTime, now, now);
+      res.status(201).json({
+        slot: {
+          id,
+          doctor_user_id: req.user.id,
+          doctor_profile_id: docProf?.id || null,
+          slot_date: slotDate,
+          slot_time: slotTime,
+          booked: 0,
+          created_at: now,
+          updated_at: now,
+        },
+      });
+    }
+  );
+
+  app.delete("/api/doctor/availability/:slotId", requireAuth, requireRole("doctor"), (req, res) => {
+    const slot = toPlain(
+      db.prepare("SELECT * FROM doctor_availability WHERE id = ? AND doctor_user_id = ?").get(req.params.slotId, req.user.id)
     );
-    const updated = toPlain(db.prepare("SELECT * FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
-    res.json({ profile: updated });
+    if (!slot) return res.status(404).json({ error: "Availability slot not found." });
+    if (slot.booked) {
+      return res.status(409).json({ error: "Cannot delete a slot that has already been booked." });
+    }
+    db.prepare("DELETE FROM doctor_availability WHERE id = ?").run(slot.id);
+    res.json({ ok: true });
+  });
+
+  app.get("/api/care/doctors", requireAuth, requireRole("patient"), (req, res) => {
+    const rows = db
+      .prepare(`
+        SELECT dpr.id AS relationship_id, dpr.doctor_user_id, dpr.status, dpr.permissions_json, dpr.updated_at,
+               u.name AS doctor_name, u.email AS doctor_email,
+               dp.specialty, dp.clinic, dp.phone
+        FROM doctor_patient_relationships dpr
+        JOIN users u ON u.id = dpr.doctor_user_id
+        LEFT JOIN doctor_profiles dp ON dp.user_id = dpr.doctor_user_id
+        WHERE dpr.patient_user_id = ? AND dpr.status != 'revoked'
+        ORDER BY dpr.updated_at DESC
+      `)
+      .all(req.user.id)
+      .map((r) => {
+        const plain = toPlain(r);
+        let permissions = {};
+        try { permissions = JSON.parse(plain.permissions_json || "{}"); } catch {}
+        return {
+          relationshipId: plain.relationship_id,
+          doctorUserId: plain.doctor_user_id,
+          doctorName: plain.doctor_name,
+          doctorEmail: plain.doctor_email,
+          specialty: plain.specialty || "General Medicine",
+          clinic: plain.clinic || "MediSense Clinic",
+          phone: plain.phone || null,
+          status: plain.status,
+          permissions,
+          updatedAt: plain.updated_at,
+        };
+      });
+    res.json({ doctors: rows });
+  });
+
+  app.delete("/api/care/share-doctor/:doctorId", requireAuth, requireRole("patient"), (req, res) => {
+    const info = db
+      .prepare(`
+        UPDATE doctor_patient_relationships
+        SET status = 'revoked', updated_at = ?
+        WHERE patient_user_id = ? AND (doctor_user_id = ? OR id = ?) AND status != 'revoked'
+      `)
+      .run(new Date().toISOString(), req.user.id, req.params.doctorId, req.params.doctorId);
+    if (info.changes === 0) {
+      return res.status(404).json({ error: "Doctor share relationship not found." });
+    }
+    logAudit(db, {
+      userId: req.user.id,
+      action: "DOCTOR_SHARE_REVOKED",
+      resourceType: "doctor_relationship",
+      resourceId: req.params.doctorId,
+      ip: req.ip,
+    });
+    res.json({ ok: true, revoked: true });
   });
 
   app.post(
@@ -1710,12 +2160,17 @@ export function createApp(options = {}) {
 
   app.get("/api/messages/:patientId", requireAuth, (req, res) => {
     const targetPatientId = req.params.patientId;
-    if (req.user.role === "patient" && req.user.id !== targetPatientId) {
-      return res.status(403).json({ error: "Cannot access messages for another patient" });
-    }
-    if (req.user.role === "doctor") {
-      const rel = db.prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'").get(req.user.id, targetPatientId);
+    if (req.user.role === "patient") {
+      if (req.user.id !== targetPatientId) {
+        return res.status(403).json({ error: "Cannot access messages for another patient" });
+      }
+    } else if (req.user.role === "doctor") {
+      const rel = db
+        .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
+        .get(req.user.id, targetPatientId);
       if (!rel) return res.status(403).json({ error: "Not authorized to view messages with this patient" });
+    } else {
+      return res.status(403).json({ error: "Not authorized to access patient-doctor messages" });
     }
 
     const rows = db
@@ -1726,7 +2181,10 @@ export function createApp(options = {}) {
         ORDER BY sent_date ASC, sent_time ASC
       `)
       .all(targetPatientId, targetPatientId)
-      .map(toPlain);
+      .map((r) => {
+        const plain = toPlain(r);
+        return { ...plain, read: Boolean(plain.read) };
+      });
 
     res.json({ messages: rows });
   });
@@ -1738,12 +2196,17 @@ export function createApp(options = {}) {
     validateRequest,
     (req, res) => {
       const targetPatientId = req.params.patientId;
-      if (req.user.role === "patient" && req.user.id !== targetPatientId) {
-        return res.status(403).json({ error: "Cannot send message as another patient" });
-      }
-      if (req.user.role === "doctor") {
-        const rel = db.prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'").get(req.user.id, targetPatientId);
+      if (req.user.role === "patient") {
+        if (req.user.id !== targetPatientId) {
+          return res.status(403).json({ error: "Cannot send message as another patient" });
+        }
+      } else if (req.user.role === "doctor") {
+        const rel = db
+          .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
+          .get(req.user.id, targetPatientId);
         if (!rel) return res.status(403).json({ error: "Not authorized to message this patient" });
+      } else {
+        return res.status(403).json({ error: "Not authorized to send patient-doctor messages" });
       }
 
       const now = new Date();
@@ -1786,6 +2249,50 @@ export function createApp(options = {}) {
     }
   );
 
+  app.post("/api/messages/:patientId/read", requireAuth, (req, res) => {
+    const targetPatientId = req.params.patientId;
+    if (req.user.role === "patient") {
+      if (req.user.id !== targetPatientId) {
+        return res.status(403).json({ error: "Cannot update messages for another patient" });
+      }
+    } else if (req.user.role === "doctor") {
+      const rel = db
+        .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
+        .get(req.user.id, targetPatientId);
+      if (!rel) return res.status(403).json({ error: "Not authorized for this patient's thread" });
+    } else {
+      return res.status(403).json({ error: "Not authorized to update patient-doctor messages" });
+    }
+
+    const mySender = req.user.role === "doctor" ? "doctor" : "patient";
+    const info = db
+      .prepare(`
+        UPDATE messages
+        SET is_read = 1
+        WHERE (thread_patient_id = ? OR user_id = ?) AND sender != ? AND is_read = 0
+      `)
+      .run(targetPatientId, targetPatientId, mySender);
+
+    const kv = db.prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(targetPatientId);
+    if (kv?.value) {
+      try {
+        const state = JSON.parse(kv.value);
+        if (state?.patients?.[0] && Array.isArray(state.patients[0].messages)) {
+          state.patients[0].messages = state.patients[0].messages.map((m) =>
+            m.sender !== mySender ? { ...m, read: true } : m
+          );
+          db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+            JSON.stringify(state),
+            new Date().toISOString(),
+            targetPatientId
+          );
+        }
+      } catch {}
+    }
+
+    res.json({ ok: true, updated: info.changes });
+  });
+
   /* ---------------------------- appointments API ---------------------------- */
 
   app.get("/api/appointments", requireAuth, (req, res) => {
@@ -1813,46 +2320,89 @@ export function createApp(options = {}) {
     [
       body("visitDate").isISO8601().withMessage("Valid visit date is required (YYYY-MM-DD)."),
       body("visitTime").matches(/^([01]\d|2[0-3]):([0-5]\d)$/).withMessage("Valid visit time is required (HH:MM)."),
-      body("doctorId").optional().isString(),
-      body("doctorName").optional().isString(),
-      body("visitType").optional().isString(),
-      body("location").optional().isString(),
-      body("notes").optional().isString(),
+      body("doctorId").optional({ nullable: true }).isString(),
+      body("doctorName").optional({ nullable: true }).isString(),
+      body("availabilitySlotId").optional({ nullable: true }).isString(),
+      body("visitType").optional({ nullable: true }).isString(),
+      body("location").optional({ nullable: true }).isString(),
+      body("notes").optional({ nullable: true }).isString(),
     ],
     validateRequest,
     (req, res) => {
       const apptId = crypto.randomUUID();
       const now = new Date().toISOString();
-      const { visitDate, visitTime, doctorId, doctorName, visitType = "Follow-up", location = "MediSense Clinic", notes } = req.body;
-
-      db.prepare(`
-        INSERT INTO appointments (id, user_id, doctor_id, doctor_name, visit_date, visit_time, visit_type, location, status, consultation_notes, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)
-      `).run(
-        apptId,
-        req.user.id,
-        doctorId || null,
-        doctorName || "Dr. Sarah Chen",
+      const {
         visitDate,
         visitTime,
-        visitType,
-        location,
-        notes || null,
-        now
-      );
+        doctorId,
+        doctorName,
+        availabilitySlotId,
+        visitType = "Follow-up",
+        location = "MediSense Clinic",
+        notes,
+      } = req.body;
 
+      let resolvedDocUserId = null;
       if (doctorId) {
         const docUser = toPlain(db.prepare("SELECT user_id FROM doctor_profiles WHERE id = ?").get(doctorId))
           || toPlain(db.prepare("SELECT id FROM users WHERE id = ? AND role = 'doctor'").get(doctorId));
-        if (docUser) {
-          const docUserId = docUser.user_id || docUser.id;
-          const relId = `doc-rel-${docUserId}-${req.user.id}`;
+        resolvedDocUserId = docUser ? (docUser.user_id || docUser.id) : null;
+      }
+
+      const normDate = String(visitDate).slice(0, 10);
+      let targetSlot = null;
+      if (availabilitySlotId) {
+        targetSlot = toPlain(db.prepare("SELECT * FROM doctor_availability WHERE id = ?").get(availabilitySlotId));
+        if (!targetSlot) return res.status(404).json({ error: "Requested availability slot was not found." });
+        if (targetSlot.booked) return res.status(409).json({ error: "This time slot is already booked." });
+        if (!resolvedDocUserId) resolvedDocUserId = targetSlot.doctor_user_id;
+      } else if (resolvedDocUserId) {
+        targetSlot = toPlain(
+          db.prepare("SELECT * FROM doctor_availability WHERE doctor_user_id = ? AND slot_date = ? AND slot_time = ?").get(
+            resolvedDocUserId,
+            normDate,
+            visitTime
+          )
+        );
+        if (targetSlot && targetSlot.booked) {
+          return res.status(409).json({ error: "This time slot is already booked." });
+        }
+      }
+
+      runTransaction(db, () => {
+        db.prepare(`
+          INSERT INTO appointments (id, user_id, doctor_id, doctor_name, visit_date, visit_time, visit_type, location, status, consultation_notes, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?)
+        `).run(
+          apptId,
+          req.user.id,
+          resolvedDocUserId || doctorId || null,
+          doctorName || "Dr. Sarah Chen",
+          normDate,
+          visitTime,
+          visitType,
+          location,
+          notes || null,
+          now
+        );
+
+        if (targetSlot) {
+          db.prepare("UPDATE doctor_availability SET booked = 1, patient_user_id = ?, appointment_id = ?, updated_at = ? WHERE id = ?").run(
+            req.user.id,
+            apptId,
+            now,
+            targetSlot.id
+          );
+        }
+
+        if (resolvedDocUserId) {
+          const relId = `doc-rel-${resolvedDocUserId}-${req.user.id}`;
           db.prepare(`
             INSERT OR IGNORE INTO doctor_patient_relationships (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
             VALUES (?, ?, ?, 'active', ?, ?, ?)
-          `).run(relId, docUserId, req.user.id, JSON.stringify({ medications: true, vitals: true, records: true }), now, now);
+          `).run(relId, resolvedDocUserId, req.user.id, JSON.stringify({ medications: true, vitals: true, records: true }), now, now);
         }
-      }
+      });
 
       logAudit(db, {
         userId: req.user.id,
@@ -1860,41 +2410,210 @@ export function createApp(options = {}) {
         resourceType: "appointment",
         resourceId: apptId,
         ip: req.ip,
-        metadata: { visitDate, visitTime, doctorName },
+        metadata: { visitDate: normDate, visitTime, doctorName },
       });
 
       res.status(201).json({
         appointment: {
           id: apptId,
           user_id: req.user.id,
-          doctor_id: doctorId,
-          doctor_name: doctorName,
-          visit_date: visitDate,
+          doctor_id: resolvedDocUserId || doctorId,
+          doctor_name: doctorName || "Dr. Sarah Chen",
+          visit_date: normDate,
           visit_time: visitTime,
           visit_type: visitType,
           location,
           status: "confirmed",
-          consultation_notes: notes,
+          consultation_notes: notes || null,
           updated_at: now,
         },
       });
     }
   );
 
+  app.patch(
+    "/api/appointments/:id",
+    requireAuth,
+    [
+      body("status").optional().isIn(["confirmed", "completed", "cancelled"]).withMessage("Invalid appointment status."),
+      body("notes").optional({ nullable: true }).isString().isLength({ max: 2000 }),
+    ],
+    validateRequest,
+    (req, res) => {
+      const appt = toPlain(db.prepare("SELECT * FROM appointments WHERE id = ?").get(req.params.id));
+      if (!appt) return res.status(404).json({ error: "Appointment not found." });
+
+      let authorized = req.user.role === "patient" && appt.user_id === req.user.id;
+      if (!authorized && req.user.role === "doctor") {
+        const docProf = toPlain(db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
+        const docId = docProf?.id;
+        const matchesDoc = appt.doctor_id === req.user.id || (docId && appt.doctor_id === docId);
+        const rel = db
+          .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
+          .get(req.user.id, appt.user_id);
+        authorized = Boolean(matchesDoc || rel);
+      }
+      if (!authorized) {
+        return res.status(403).json({ error: "Not authorized to modify this appointment." });
+      }
+
+      if (req.user.role === "patient" && req.body.status === "completed") {
+        return res.status(403).json({ error: "Only doctors can mark appointments completed." });
+      }
+
+      const nextStatus = req.body.status || appt.status;
+      const nextNotes = req.body.notes !== undefined ? req.body.notes : appt.consultation_notes;
+      const now = new Date().toISOString();
+
+      runTransaction(db, () => {
+        db.prepare("UPDATE appointments SET status = ?, consultation_notes = ?, updated_at = ? WHERE id = ?").run(
+          nextStatus,
+          nextNotes,
+          now,
+          appt.id
+        );
+        if (nextStatus === "cancelled") {
+          db.prepare(
+            "UPDATE doctor_availability SET booked = 0, patient_user_id = NULL, appointment_id = NULL, updated_at = ? WHERE appointment_id = ? OR (patient_user_id = ? AND slot_date = ? AND slot_time = ?)"
+          ).run(
+            now,
+            appt.id,
+            appt.user_id,
+            appt.visit_date,
+            appt.visit_time
+          );
+        }
+        const kv = db.prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(appt.user_id);
+        if (kv?.value) {
+          try {
+            const state = JSON.parse(kv.value);
+            const pat = state?.patients?.[0];
+            if (pat) {
+              if (Array.isArray(pat.appointments)) {
+                pat.appointments = pat.appointments.map((a) =>
+                  a.id === appt.id ? { ...a, status: nextStatus, notes: nextNotes ?? a.notes } : a
+                );
+              }
+              if (pat.nextVisit?.id === appt.id && nextStatus === "cancelled") {
+                pat.nextVisit = null;
+              }
+              db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+                JSON.stringify(state),
+                now,
+                appt.user_id
+              );
+            }
+          } catch {}
+        }
+      });
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: nextStatus === "cancelled" ? "APPOINTMENT_CANCELLED" : "APPOINTMENT_UPDATED",
+        resourceType: "appointment",
+        resourceId: appt.id,
+        ip: req.ip,
+        metadata: { status: nextStatus },
+      });
+
+      res.json({
+        appointment: {
+          ...appt,
+          status: nextStatus,
+          consultation_notes: nextNotes,
+          updated_at: now,
+        },
+      });
+    }
+  );
+
+  app.delete("/api/appointments/:id", requireAuth, (req, res) => {
+    const appt = toPlain(db.prepare("SELECT * FROM appointments WHERE id = ?").get(req.params.id));
+    if (!appt) return res.status(404).json({ error: "Appointment not found." });
+
+    let authorized = req.user.role === "patient" && appt.user_id === req.user.id;
+    if (!authorized && req.user.role === "doctor") {
+      const docProf = toPlain(db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
+      const matchesDoc = appt.doctor_id === req.user.id || (docProf?.id && appt.doctor_id === docProf.id);
+      authorized = Boolean(matchesDoc);
+    }
+    if (!authorized) {
+      return res.status(403).json({ error: "Not authorized to cancel this appointment." });
+    }
+
+    const now = new Date().toISOString();
+    runTransaction(db, () => {
+      db.prepare("UPDATE appointments SET status = 'cancelled', updated_at = ? WHERE id = ?").run(now, appt.id);
+      db.prepare(
+        "UPDATE doctor_availability SET booked = 0, patient_user_id = NULL, appointment_id = NULL, updated_at = ? WHERE appointment_id = ? OR (patient_user_id = ? AND slot_date = ? AND slot_time = ?)"
+      ).run(
+        now,
+        appt.id,
+        appt.user_id,
+        appt.visit_date,
+        appt.visit_time
+      );
+      const kv = db.prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(appt.user_id);
+      if (kv?.value) {
+        try {
+          const state = JSON.parse(kv.value);
+          const pat = state?.patients?.[0];
+          if (pat) {
+            if (Array.isArray(pat.appointments)) {
+              pat.appointments = pat.appointments.map((a) =>
+                a.id === appt.id ? { ...a, status: "cancelled" } : a
+              );
+            }
+            if (pat.nextVisit?.id === appt.id) {
+              pat.nextVisit = null;
+            }
+            db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+              JSON.stringify(state),
+              now,
+              appt.user_id
+            );
+          }
+        } catch {}
+      }
+    });
+
+    logAudit(db, {
+      userId: req.user.id,
+      action: "APPOINTMENT_CANCELLED",
+      resourceType: "appointment",
+      resourceId: appt.id,
+      ip: req.ip,
+    });
+
+    res.json({ ok: true, status: "cancelled" });
+  });
+
   /* --------------------------- drug interaction API --------------------------- */
 
-  app.post("/api/interactions/check", requireAuth, async (req, res) => {
-    const { drugA, drugB, medications = [], allergies = [], legacyAllergyText = "" } = req.body || {};
-    const report = await analyzeMedications({
-      drugA,
-      drugB,
-      medications: Array.isArray(medications) ? medications.slice(0, 60) : [],
-      allergies: Array.isArray(allergies) ? allergies.slice(0, 60) : [],
-      legacyAllergyText: String(legacyAllergyText || "").slice(0, 500),
-      enableOpenFdaLookup: config.enableOpenFdaLookup,
-    });
-    res.json(report);
-  });
+  app.post(
+    "/api/interactions/check",
+    requireAuth,
+    [
+      body("drugA").optional({ nullable: true }).isString().isLength({ max: 120 }),
+      body("drugB").optional({ nullable: true }).isString().isLength({ max: 120 }),
+      body("medications").optional().isArray({ max: 60 }),
+      body("allergies").optional().isArray({ max: 60 }),
+      body("legacyAllergyText").optional({ nullable: true }).isString().isLength({ max: 500 }),
+    ],
+    validateRequest,
+    async (req, res) => {
+      const { drugA, drugB, medications = [], allergies = [], legacyAllergyText = "" } = req.body || {};
+      const report = await analyzeMedications({
+        drugA,
+        drugB,
+        medications: Array.isArray(medications) ? medications.slice(0, 60) : [],
+        allergies: Array.isArray(allergies) ? allergies.slice(0, 60) : [],
+        legacyAllergyText: String(legacyAllergyText || "").slice(0, 500),
+        enableOpenFdaLookup: config.enableOpenFdaLookup,
+      });
+      res.json(report);
+    }
+  );
 
   /* ------------------------- web push notifications API ------------------------ */
 

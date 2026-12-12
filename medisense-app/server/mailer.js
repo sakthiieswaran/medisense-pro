@@ -7,6 +7,10 @@
 import { Resend } from "resend";
 import nodemailer from "nodemailer";
 
+function sanitizeHeaderValue(str) {
+  return String(str || "").replace(/[\r\n\0]+/g, " ").trim();
+}
+
 function escapeHtml(str) {
   return String(str || "")
     .replace(/&/g, "&amp;")
@@ -119,9 +123,10 @@ Security Notice: Never share this code with anyone. MediSense staff will never a
 — The MediSense Health Team`;
 }
 
-export function renderVerificationHtml({ name, token }) {
+export function renderVerificationHtml({ name, token, verifyUrl }) {
   const safeName = name ? escapeHtml(name) : "MediSense Member";
   const safeToken = escapeHtml(token);
+  const safeUrl = verifyUrl ? escapeHtml(verifyUrl) : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -144,10 +149,13 @@ export function renderVerificationHtml({ name, token }) {
             <td style="padding: 32px; color: #334155;">
               <p style="margin: 0 0 16px 0; font-size: 15px; line-height: 24px;">Hello <strong>${safeName}</strong>,</p>
               <p style="margin: 0 0 24px 0; font-size: 15px; line-height: 24px; color: #475569;">
-                Welcome to MediSense! Please use the verification token below to confirm your account:
+                Welcome to MediSense! Confirm your email address${safeUrl ? " by clicking the button below or entering" : " using"} the verification token below:
               </p>
+              ${safeUrl ? `<div style="text-align: center; margin-bottom: 20px;">
+                <a href="${safeUrl}" style="display: inline-block; padding: 12px 24px; border-radius: 10px; background-color: #0d9488; color: #ffffff; font-weight: 600; font-size: 14px; text-decoration: none;">Verify Email Address</a>
+              </div>` : ""}
               <div style="background-color: #f0fdfa; border: 1.5px solid #99f6e4; border-radius: 12px; padding: 18px; text-align: center; margin-bottom: 24px;">
-                <div style="font-family: monospace; font-size: 24px; font-weight: 700; letter-spacing: 2px; color: #0f766e; word-break: break-all;">
+                <div style="font-family: monospace; font-size: 18px; font-weight: 700; letter-spacing: 1px; color: #0f766e; word-break: break-all;">
                   ${safeToken}
                 </div>
               </div>
@@ -162,10 +170,10 @@ export function renderVerificationHtml({ name, token }) {
 </html>`;
 }
 
-export function renderVerificationText({ name, token }) {
+export function renderVerificationText({ name, token, verifyUrl }) {
   return `Hello ${name || "there"},
 
-Welcome to MediSense! Use this verification token to confirm your email address:
+Welcome to MediSense! ${verifyUrl ? `Verify your email address by visiting:\n${verifyUrl}\n\nOr use this` : "Use this"} verification token:
 
   ${token}
 
@@ -194,14 +202,15 @@ export function createMailer(firstArg, secondArg) {
     return {
       isConfigured: true,
       provider: "resend",
-      async sendVerificationEmail({ to, name, token }) {
+      async sendVerificationEmail({ to, name, token, verifyUrl }) {
         try {
+          const cleanTo = sanitizeHeaderValue(to).toLowerCase();
           const { data, error } = await resend.emails.send({
             from: fromAddress,
-            to: [to],
+            to: [cleanTo],
             subject: "Verify your MediSense email address",
-            html: renderVerificationHtml({ name, token }),
-            text: renderVerificationText({ name, token }),
+            html: renderVerificationHtml({ name, token, verifyUrl }),
+            text: renderVerificationText({ name, token, verifyUrl }),
           });
           if (error) {
             console.error("[medisense-mail] Resend verification email failed:", error.message || error);
@@ -223,10 +232,11 @@ export function createMailer(firstArg, secondArg) {
       },
       async sendPasswordResetEmail({ to, name, token }) {
         try {
+          const cleanTo = sanitizeHeaderValue(to).toLowerCase();
           const { data, error } = await resend.emails.send({
             from: fromAddress,
-            to: [to],
-            subject: `MediSense Password Reset Code: ${token}`,
+            to: [cleanTo],
+            subject: "MediSense – Password Reset Verification Code",
             html: renderPasswordResetHtml({ name, token }),
             text: renderPasswordResetText({ name, token }),
           });
@@ -270,8 +280,8 @@ export function createMailer(firstArg, secondArg) {
       try {
         const info = await transporter.sendMail({
           from: smtpConfig.from,
-          to,
-          subject,
+          to: sanitizeHeaderValue(to).toLowerCase(),
+          subject: sanitizeHeaderValue(subject),
           html,
           text,
         });
@@ -285,18 +295,18 @@ export function createMailer(firstArg, secondArg) {
     return {
       isConfigured: true,
       provider: "smtp",
-      async sendVerificationEmail({ to, name, token }) {
+      async sendVerificationEmail({ to, name, token, verifyUrl }) {
         return deliverSmtp({
           to,
           subject: "Verify your MediSense email address",
-          html: renderVerificationHtml({ name, token }),
-          text: renderVerificationText({ name, token }),
+          html: renderVerificationHtml({ name, token, verifyUrl }),
+          text: renderVerificationText({ name, token, verifyUrl }),
         });
       },
       async sendPasswordResetEmail({ to, name, token }) {
         return deliverSmtp({
           to,
-          subject: `MediSense password reset code: ${token}`,
+          subject: "MediSense – Password Reset Verification Code",
           html: renderPasswordResetHtml({ name, token }),
           text: renderPasswordResetText({ name, token }),
         });

@@ -28,11 +28,15 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
 
   it("1. Migrations inspection: executes all migrations and validates schema versioning", () => {
     const migrations = db.prepare("SELECT * FROM schema_migrations ORDER BY version ASC").all();
-    assert.equal(migrations.length, 2, "Both Migration 1 and Migration 2 must be applied");
+    assert.equal(migrations.length, 4, "Migrations 1, 2, 3, and 4 must be applied");
     assert.equal(migrations[0].version, 1);
     assert.equal(migrations[0].name, "initial_relational_schema");
     assert.equal(migrations[1].version, 2);
     assert.equal(migrations[1].name, "doctor_patient_relationships");
+    assert.equal(migrations[2].version, 3);
+    assert.equal(migrations[2].name, "security_hardening_and_availability_indexes");
+    assert.equal(migrations[3].version, 4);
+    assert.equal(migrations[3].name, "sessions_and_security_policies");
 
     // Verify key tables exist
     const tables = db
@@ -42,11 +46,13 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
 
     const requiredTables = [
       "users",
+      "user_sessions",
       "revoked_tokens",
       "patient_profiles",
       "doctor_profiles",
       "caregiver_relationships",
       "doctor_patient_relationships",
+      "doctor_availability",
       "medications",
       "dose_history",
       "health_measurements",
@@ -60,6 +66,11 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
       "audit_logs",
       "user_kv_store",
     ];
+
+    const userCols = db.prepare("PRAGMA table_info(users)").all().map((c) => c.name);
+    assert.ok(userCols.includes("reset_attempts"), "users.reset_attempts column must exist");
+    assert.ok(userCols.includes("reset_verified_at"), "users.reset_verified_at column must exist");
+    assert.ok(userCols.includes("session_version"), "users.session_version column must exist");
 
     for (const reqTable of requiredTables) {
       assert.ok(tables.includes(reqTable), `Table '${reqTable}' must exist in schema`);

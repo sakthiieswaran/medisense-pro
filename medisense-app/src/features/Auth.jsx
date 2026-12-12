@@ -10,6 +10,7 @@ import {
   login as apiLogin,
   register as apiRegister,
   forgotPassword as apiForgotPassword,
+  verifyResetOtp as apiVerifyResetOtp,
   resetPassword as apiResetPassword,
   verifyEmail as apiVerifyEmail,
 } from "../apiStorage.js";
@@ -28,22 +29,34 @@ const FEATURES = [
   { icon: Activity, text: "Real-time vitals & trends" },
 ];
 
-export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
+export default function LoginPage({ onAuthenticated, onOfflineDemo, sessionNotice = "" }) {
   const [role, setRole] = useState("patient");
-  const [mode, setMode] = useState("login"); // login | register | forgot | reset | verify
+  const [mode, setMode] = useState("login"); // login | register | forgot | verifyOtp | reset
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [newName, setNewName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [resetToken, setResetToken] = useState("");
+  const [resetGrant, setResetGrant] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [consentPrivacy, setConsentPrivacy] = useState(false);
   const [consentHealth, setConsentHealth] = useState(false);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [generatedCode, setGeneratedCode] = useState("");
+  const [notice, setNotice] = useState(sessionNotice || "");
+
+  useEffect(() => {
+    if (sessionNotice) setNotice(sessionNotice);
+  }, [sessionNotice]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return undefined;
+    const t = setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [resendCooldown]);
 
   // Check URL query params for verification / reset links
   useEffect(() => {
@@ -52,11 +65,16 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
     const rToken = params.get("resetToken");
     if (rToken) {
       setResetToken(rToken);
+      setResetGrant(rToken);
       setMode("reset");
+      window.history?.replaceState?.({}, "", window.location.pathname);
     } else if (vToken) {
       setBusy(true);
       apiVerifyEmail(vToken)
-        .then(() => setNotice("Email verified! You can now sign in."))
+        .then(() => {
+          setNotice("Email verified! You can now sign in.");
+          window.history?.replaceState?.({}, "", window.location.pathname);
+        })
         .catch((e) => setError(e.message || "Email verification failed."))
         .finally(() => setBusy(false));
     }
@@ -66,7 +84,10 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
     setMode(nextMode);
     setError("");
     setNotice("");
-    setGeneratedCode("");
+    setResetToken("");
+    setResetGrant("");
+    setNewPassword("");
+    setConfirmPassword("");
   };
 
   const handleSubmit = async (e) => {
@@ -75,20 +96,36 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
     setNotice("");
 
     if (mode === "forgot") {
-      if (!email.trim()) return setError("Please enter your email address.");
+      if (!email.trim()) return setError("Please enter your registered email address.");
       setBusy(true);
       try {
         const res = await apiForgotPassword(email.trim());
-        setNotice(res.message || "A 6-digit verification code has been dispatched to your email.");
-        if (res.emailSent) {
-          setGeneratedCode("");
-        } else {
-          setGeneratedCode(res.code || res.devResetToken || "");
-        }
+        setNotice(res.message || "If an account exists for that email, a 6-digit password reset code has been sent.");
         setResetToken("");
+        setResetGrant("");
+        setResendCooldown(30);
+        setMode("verifyOtp");
+      } catch (err) {
+        setError(err.message || "Could not send verification email.");
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    if (mode === "verifyOtp") {
+      const cleanCode = resetToken.trim();
+      if (!/^\d{6}$/.test(cleanCode)) {
+        return setError("Please enter the 6-digit verification code sent to your email.");
+      }
+      setBusy(true);
+      try {
+        const res = await apiVerifyResetOtp(email.trim(), cleanCode);
+        setResetGrant(res.resetGrant || cleanCode);
+        setNotice("Code verified! Please choose a strong new password.");
         setMode("reset");
       } catch (err) {
-        setError(err.message || "Could not request password reset.");
+        setError(err.message || "Invalid or expired verification code.");
       } finally {
         setBusy(false);
       }
@@ -96,17 +133,25 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
     }
 
     if (mode === "reset") {
-      if (!resetToken.trim() || newPassword.length < 8) {
-        return setError("Enter your verification code and a new password (8+ chars with letters and numbers).");
+      const activeGrant = resetGrant || resetToken.trim();
+      if (!activeGrant) {
+        return setError("Please verify your email code first.");
+      }
+      if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/[0-9]/.test(newPassword)) {
+        return setError("Password must be at least 8 characters and include both letters and numbers.");
+      }
+      if (newPassword !== confirmPassword) {
+        return setError("New password and confirmation do not match.");
       }
       setBusy(true);
       try {
-        const res = await apiResetPassword(resetToken.trim(), newPassword, email.trim());
+        const res = await apiResetPassword(activeGrant, newPassword, email.trim());
         setNotice(res.message || "Password updated. Sign in with your new password.");
         setPassword("");
         setNewPassword("");
+        setConfirmPassword("");
         setResetToken("");
-        setGeneratedCode("");
+        setResetGrant("");
         setMode("login");
       } catch (err) {
         setError(err.message || "Password reset failed.");
@@ -170,7 +215,8 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
     login: `Sign in to MediSense`,
     register: `Create your account`,
     forgot: "Reset your password",
-    reset: "Enter reset code",
+    verifyOtp: "Check your email inbox",
+    reset: "Set a new password",
   };
 
   const subtitleMap = {
@@ -182,10 +228,9 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
         : "Review consenting patients, manage prescriptions, and publish clinic slots.",
     register:
       "Join MediSense to take control of your health journey.",
-    forgot: "Enter your account email and we'll issue a time-limited reset code.",
-    reset: ALLOW_DEMO
-      ? "Paste your reset code (check server logs in dev mode) and choose a new password."
-      : "Enter the password reset code sent to your email and choose a new password.",
+    forgot: "Enter your registered email address and we'll email a 6-digit verification code.",
+    verifyOtp: `Enter the 6-digit verification code sent to ${email || "your email address"}.`,
+    reset: "Choose a strong new password (8+ characters with letters and numbers).",
   };
 
   return (
@@ -254,8 +299,8 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
 
       {/* ── Mobile top bar ── */}
       <div
-        className="lg:hidden fixed top-0 left-0 right-0 z-10 flex items-center gap-2.5 px-5 py-4"
-        style={{ background: "var(--color-primary)" }}
+        className="lg:hidden fixed top-0 left-0 right-0 z-10 flex items-center gap-2.5 px-4 sm:px-5 pb-3.5"
+        style={{ background: "var(--color-primary)", paddingTop: "max(env(safe-area-inset-top), 14px)" }}
       >
         <div className="w-7 h-7 rounded-[10px] flex items-center justify-center bg-white/20">
           <Heart size={14} color="white" strokeWidth={2.5} />
@@ -265,14 +310,14 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
 
       {/* ── Right form panel ── */}
       <div
-        className="flex-1 flex items-center justify-center px-5 py-10 lg:py-12 pt-24 lg:pt-12"
+        className="flex-1 flex items-center justify-center px-3.5 sm:px-5 py-8 lg:py-12 pt-20 sm:pt-24 lg:pt-12"
         style={{ background: "var(--color-bg)" }}
       >
         <div className="w-full max-w-[420px]">
 
           {/* Form card */}
           <div
-            className="rounded-[20px] p-7"
+            className="rounded-[20px] p-5 sm:p-7"
             style={{
               background: "var(--color-card)",
               boxShadow: "0 1px 3px rgba(0,0,0,0.06), 0 8px 24px rgba(0,0,0,0.08)",
@@ -444,46 +489,46 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
                 />
               )}
 
-              {mode === "reset" && (
-                <>
-                  {generatedCode && (
-                    <div
-                      className="rounded-[14px] p-3.5 mb-3 border text-[12.5px]"
-                      style={{
-                        background: "rgba(0, 210, 184, 0.08)",
-                        borderColor: "rgba(0, 210, 184, 0.25)",
-                      }}
-                    >
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="font-semibold text-teal-400">Local Dev Code for {email}:</span>
-                        <button
-                          type="button"
-                          onClick={() => setResetToken(generatedCode)}
-                          className="text-[11px] font-semibold underline hover:opacity-85"
-                          style={{ color: "var(--color-primary)" }}
-                        >
-                          Auto-fill
-                        </button>
-                      </div>
-                      <div
-                        className="font-mono text-[18px] tracking-widest text-center py-1.5 rounded-[8px] font-bold"
-                        style={{ background: "var(--color-surface-2)", color: "var(--color-ink)" }}
-                      >
-                        {generatedCode}
-                      </div>
-                      <div className="text-[11px] mt-1.5 opacity-80" style={{ color: "var(--color-ink-soft)" }}>
-                        Email service unconfigured in this dev session. Use the local code above or check your email when live.
-                      </div>
-                    </div>
-                  )}
+              {mode === "verifyOtp" && (
+                <div className="space-y-3">
                   <Field
                     label="6-digit verification code"
                     name="resetToken"
                     value={resetToken}
-                    onChange={(e) => setResetToken(e.target.value)}
+                    onChange={(e) => setResetToken(e.target.value.replace(/\D/g, "").slice(0, 6))}
                     placeholder="Enter 6-digit code"
+                    autoComplete="one-time-code"
                     required
                   />
+                  <div className="flex items-center justify-between text-[12px]" style={{ color: "var(--color-ink-soft)" }}>
+                    <span>Didn't receive it? Check Spam or wait a moment.</span>
+                    <button
+                      type="button"
+                      disabled={resendCooldown > 0 || busy}
+                      onClick={async () => {
+                        setError("");
+                        setBusy(true);
+                        try {
+                          const res = await apiForgotPassword(email.trim());
+                          setNotice(res.message || "A fresh 6-digit verification code has been sent.");
+                          setResendCooldown(30);
+                        } catch (err) {
+                          setError(err.message || "Could not resend code.");
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="font-semibold hover:underline disabled:opacity-50 flex-shrink-0 ml-2"
+                      style={{ color: "var(--color-primary)" }}
+                    >
+                      {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : "Resend code"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {mode === "reset" && (
+                <>
                   <Field
                     label="New password"
                     name="newPassword"
@@ -491,6 +536,16 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="8+ chars, letters & numbers"
+                    autoComplete="new-password"
+                    required
+                  />
+                  <Field
+                    label="Confirm new password"
+                    name="confirmPassword"
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your new password"
                     autoComplete="new-password"
                     required
                   />
@@ -555,7 +610,9 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
                   : mode === "register"
                   ? `Create account`
                   : mode === "forgot"
-                  ? "Send reset code"
+                  ? "Send verification code"
+                  : mode === "verifyOtp"
+                  ? "Verify 6-digit code"
                   : mode === "reset"
                   ? "Update password"
                   : `Sign in`}
@@ -654,7 +711,7 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
                   <span className="text-[11.5px]" style={{ color: "var(--color-ink-soft)" }}>
                     1-Click Instant Access:
                   </span>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
                       onClick={() => onOfflineDemo("patient")}
@@ -662,6 +719,14 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo }) {
                       style={{ background: "var(--color-primary)" }}
                     >
                       Patient Demo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOfflineDemo("caregiver")}
+                      className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium border"
+                      style={{ borderColor: "var(--color-hair)", color: "var(--color-ink-soft)" }}
+                    >
+                      Caregiver Demo
                     </button>
                     <button
                       type="button"

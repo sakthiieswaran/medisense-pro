@@ -14,15 +14,27 @@
  *     person hasn't connected an account. Personal vs shared data both map
  *     to localStorage here since backend "sharing" isn't part of this demo.
  */
-import { isConnected, remoteGet, remoteSet, remoteDelete, remoteList } from "./apiStorage.js";
+import { isConnected, remoteGet, remoteSet, remoteDelete, remoteList, getCachedUser } from "./apiStorage.js";
 
 const PREFIX = "medisense_storage:";
 
+function scopedPrefix() {
+  const user = getCachedUser();
+  return user?.id ? `${PREFIX}${user.id}:` : `${PREFIX}anon:`;
+}
+
+function scopedKey(key) {
+  return scopedPrefix() + key;
+}
+
 function readAll() {
   const out = {};
+  const activePrefix = scopedPrefix();
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
-    if (key.startsWith(PREFIX)) out[key.slice(PREFIX.length)] = localStorage.getItem(key);
+    if (key && key.startsWith(activePrefix)) {
+      out[key.slice(activePrefix.length)] = localStorage.getItem(key);
+    }
   }
   return out;
 }
@@ -35,23 +47,20 @@ window.storage = {
       try {
         const remote = await remoteGet(key);
         window.storage.lastSyncError = null;
-        // Keep localStorage warm with whatever the backend has, so the
-        // very next offline load (backend down, airplane mode, etc.) is
-        // still correct.
-        localStorage.setItem(PREFIX + key, remote.value);
+        localStorage.setItem(scopedKey(key), remote.value);
         return remote;
       } catch (err) {
         window.storage.lastSyncError = err;
-        // Not on the backend yet, or backend unreachable — fall through.
+        // Not on the backend yet (e.g. brand-new user) or offline — check scoped cache only
       }
     }
-    const raw = localStorage.getItem(PREFIX + key);
+    const raw = localStorage.getItem(scopedKey(key));
     if (raw === null) throw new Error(`Key not found: ${key}`);
     return { key, value: raw, shared: false };
   },
 
   async set(key, value) {
-    localStorage.setItem(PREFIX + key, value);
+    localStorage.setItem(scopedKey(key), value);
     if (isConnected()) {
       remoteSet(key, value)
         .then(() => {
@@ -75,8 +84,9 @@ window.storage = {
   },
 
   async delete(key) {
-    const existed = localStorage.getItem(PREFIX + key) !== null;
-    localStorage.removeItem(PREFIX + key);
+    const target = scopedKey(key);
+    const existed = localStorage.getItem(target) !== null;
+    localStorage.removeItem(target);
     if (isConnected()) {
       remoteDelete(key).catch(() => {});
     }
@@ -88,7 +98,7 @@ window.storage = {
       try {
         return await remoteList(prefix);
       } catch {
-        // fall through to local
+        // fall through to scoped local
       }
     }
     const keys = Object.keys(readAll()).filter((k) => !prefix || k.startsWith(prefix));

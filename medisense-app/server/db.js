@@ -311,6 +311,66 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_doc_rel_patient ON doctor_patient_relationships(patient_user_id);
     `,
   },
+  {
+    version: 3,
+    name: "security_hardening_and_availability_indexes",
+    sql: `
+      CREATE TABLE IF NOT EXISTS doctor_availability (
+        id TEXT PRIMARY KEY,
+        doctor_user_id TEXT NOT NULL,
+        doctor_profile_id TEXT,
+        slot_date TEXT NOT NULL,
+        slot_time TEXT NOT NULL,
+        booked INTEGER NOT NULL DEFAULT 0,
+        patient_user_id TEXT,
+        appointment_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (doctor_user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (patient_user_id) REFERENCES users(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_availability_doctor ON doctor_availability(doctor_user_id, slot_date);
+      CREATE INDEX IF NOT EXISTS idx_availability_open ON doctor_availability(slot_date, booked);
+      CREATE INDEX IF NOT EXISTS idx_appointments_doctor ON appointments(doctor_id, visit_date);
+      CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_patient_id, sent_date, sent_time);
+      CREATE INDEX IF NOT EXISTS idx_revoked_expires ON revoked_tokens(expires_at);
+    `,
+    run(db) {
+      const cols = new Set(db.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+      if (!cols.has("reset_attempts")) {
+        db.exec("ALTER TABLE users ADD COLUMN reset_attempts INTEGER NOT NULL DEFAULT 0;");
+      }
+      if (!cols.has("session_version")) {
+        db.exec("ALTER TABLE users ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1;");
+      }
+    },
+  },
+  {
+    version: 4,
+    name: "sessions_and_security_policies",
+    sql: `
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        sid TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        session_version INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        last_activity_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        user_agent TEXT,
+        ip_address TEXT,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, revoked_at);
+      CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+    `,
+    run(db) {
+      const cols = new Set(db.prepare("PRAGMA table_info(users)").all().map((c) => c.name));
+      if (!cols.has("reset_verified_at")) {
+        db.exec("ALTER TABLE users ADD COLUMN reset_verified_at TEXT;");
+      }
+    },
+  },
 ];
 
 function applyMigrations(db) {
@@ -327,7 +387,8 @@ function applyMigrations(db) {
   for (const m of MIGRATIONS) {
     if (applied.has(m.version)) continue;
     runTransaction(db, () => {
-      db.exec(m.sql);
+      if (m.sql) db.exec(m.sql);
+      if (typeof m.run === "function") m.run(db);
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
         m.version,
         m.name,
@@ -409,6 +470,10 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
   if (!primaryPatient) return;
 
   runTransaction(db, () => {
+    const emergencyStr = primaryPatient.emergencyContact && typeof primaryPatient.emergencyContact === "object"
+      ? `${primaryPatient.emergencyContact.name || ""}${primaryPatient.emergencyContact.phone ? ` — ${primaryPatient.emergencyContact.phone}` : ""}`.trim() || null
+      : primaryPatient.emergencyContact || null;
+
     db.prepare(`
       INSERT INTO patient_profiles (user_id, patient_id, name, dob, sex, phone, emergency_contact, conditions, allergies, height_cm, goals_json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -424,7 +489,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       primaryPatient.dob || null,
       primaryPatient.sex || null,
       primaryPatient.phone || null,
-      primaryPatient.emergencyContact || null,
+      emergencyStr,
       primaryPatient.conditions || null,
       primaryPatient.allergies || null,
       primaryPatient.body?.heightCm != null ? Number(primaryPatient.body.heightCm) : null,
@@ -520,6 +585,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       );
     }
 
+    db.prepare("DELETE FROM health_measurements WHERE user_id = ?").run(userId);
     const insHealth = db.prepare(`
       INSERT INTO health_measurements (id, user_id, record_date, metric_type, value_num, secondary_num, payload_json, source, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -530,11 +596,13 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
     for (const r of (primaryPatient.healthRecords || []).slice(-450)) {
       const rowId = r.id || crypto.randomUUID();
       if (r.heartRate != null) insHealth.run(`${userId}:${rowId}:hr`, userId, r.date, "heartRate", Number(r.heartRate), null, null, r.source || "manual", now);
+      if (r.restingHeartRate != null) insHealth.run(`${userId}:${rowId}:rhr`, userId, r.date, "restingHeartRate", Number(r.restingHeartRate), null, null, r.source || "manual", now);
       if (r.systolic != null) insHealth.run(`${userId}:${rowId}:bp`, userId, r.date, "bloodPressure", Number(r.systolic), r.diastolic != null ? Number(r.diastolic) : null, null, r.source || "manual", now);
       if (r.glucose != null) insHealth.run(`${userId}:${rowId}:glu`, userId, r.date, "glucose", Number(r.glucose), null, null, r.source || "manual", now);
       if (r.weight != null) insHealth.run(`${userId}:${rowId}:wt`, userId, r.date, "weight", Number(r.weight), null, null, r.source || "manual", now);
       if (r.temperature != null) insHealth.run(`${userId}:${rowId}:tmp`, userId, r.date, "temperature", Number(r.temperature), null, null, r.source || "manual", now);
       if (r.bloodOxygen != null) insHealth.run(`${userId}:${rowId}:spo2`, userId, r.date, "bloodOxygen", Number(r.bloodOxygen), null, null, r.source || "manual", now);
+      if (r.respiratoryRate != null) insHealth.run(`${userId}:${rowId}:rr`, userId, r.date, "respiratoryRate", Number(r.respiratoryRate), null, null, r.source || "manual", now);
     }
 
     db.prepare("DELETE FROM medical_records WHERE user_id = ?").run(userId);
@@ -566,7 +634,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
         `${userId}:next`,
         userId,
         nv.doctorId || state.doctor?.id || null,
-        state.doctor?.name || null,
+        nv.doctorName || state.doctor?.name || null,
         String(nv.date || ""),
         String(nv.time || ""),
         nv.type || "Follow-up",
@@ -575,6 +643,8 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
         nv.notes || null,
         now
       );
+    } else {
+      db.prepare("DELETE FROM appointments WHERE id = ? AND user_id = ?").run(`${userId}:next`, userId);
     }
     for (const ap of primaryPatient.appointmentHistory || []) {
       insAppt.run(
@@ -592,17 +662,28 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       );
     }
 
+    const findExistingMsg = db.prepare("SELECT id, is_read FROM messages WHERE id = ? OR id = ?");
+    const updMsgRead = db.prepare("UPDATE messages SET is_read = ? WHERE id = ?");
     const insMsg = db.prepare(`
       INSERT INTO messages (id, user_id, thread_patient_id, sender, body, sent_date, sent_time, is_read)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        is_read=excluded.is_read
+        is_read=CASE WHEN messages.is_read = 1 OR excluded.is_read = 1 THEN 1 ELSE 0 END
     `);
     for (const msg of (primaryPatient.messages || []).slice(-200)) {
+      const rawId = String(msg.id || crypto.randomUUID());
+      const prefixedId = `${userId}:${rawId}`;
+      const existing = findExistingMsg.get(rawId, prefixedId);
+      if (existing) {
+        if (msg.read && !existing.is_read) {
+          updMsgRead.run(1, existing.id);
+        }
+        continue;
+      }
       insMsg.run(
-        `${userId}:${msg.id || crypto.randomUUID()}`,
+        prefixedId,
         userId,
-        String(primaryPatient.id || "p1"),
+        String(userId),
         String(msg.sender || "patient"),
         String(msg.text || ""),
         String(msg.date || ""),

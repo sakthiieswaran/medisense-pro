@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
   Users, Pill, AlertTriangle, HeartPulse, PhoneCall, ShieldCheck, CheckCircle2,
-  Activity as ActivityIcon, Moon, FileText, RefreshCw,
+  Activity as ActivityIcon, Moon, FileText, RefreshCw, CalendarDays, Bell, Lock,
 } from "lucide-react";
 import {
   COLORS, Card, Heading, EmptyState, StatTile, StatusPill, PinnedCardHeader,
-  fmtDate, to12h, todayISO, addDays, toast, round1,
+  fmtDate, fmtDateLong, to12h, todayISO, addDays, toast, round1,
 } from "../shared.jsx";
 import { todaysSchedule, computeAdherence } from "../data/seed.js";
 import { VITAL_METRICS, metricSeries, seriesStats } from "../data/healthRecords.js";
@@ -15,6 +15,15 @@ import { fetchCaregiverPatients, acceptCaregiverInvite, isConnected } from "../a
    Caregiver Portal — Least-privilege shared view for family/caregivers
    Displays only health categories explicitly authorized by the patient.
    ========================================================================= */
+
+function parseEmergencyContact(raw) {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    const clean = raw.trim();
+    return clean ? { name: clean, relation: "", phone: "" } : null;
+  }
+  return raw?.name ? raw : null;
+}
 
 function AuthorizedPatientView({ entry }) {
   const { patientName, permissions = {}, data: patient } = entry;
@@ -26,12 +35,14 @@ function AuthorizedPatientView({ entry }) {
     );
   }
 
+  const emergency = parseEmergencyContact(patient.emergencyContact);
   const grantedKeys = Object.entries(permissions).filter(([, v]) => Boolean(v)).map(([k]) => k);
   const schedule = permissions.medications ? todaysSchedule({ medications: patient.medications || [], logs: patient.logs || [] }) : [];
   const adherence7 = permissions.medications && (patient.logs || []).length ? computeAdherence(patient.logs, 7) : null;
   const missedRecent = permissions.medications
     ? (patient.logs || []).filter((l) => l.status === "Missed" && l.date >= addDays(todayISO(), -14))
     : [];
+  const notifications = (patient.notifications || []).slice(0, 5);
 
   const vitalKeys = [];
   if (permissions.vitals) vitalKeys.push("heartRate", "bloodPressure", "bloodOxygen", "temperature");
@@ -39,6 +50,7 @@ function AuthorizedPatientView({ entry }) {
 
   const latestAct = permissions.activity && patient.activity?.length ? patient.activity[patient.activity.length - 1] : null;
   const latestSleep = permissions.sleep && patient.sleep?.length ? patient.sleep[patient.sleep.length - 1] : null;
+  const showAppointments = permissions.appointments !== false && (patient.nextVisit || patient.appointmentHistory?.length > 0);
 
   return (
     <div className="space-y-5">
@@ -62,13 +74,13 @@ function AuthorizedPatientView({ entry }) {
             </div>
           </div>
 
-          {patient.emergencyContact?.name && (
-            <div className="p-3 rounded-[14px] text-[13px]" style={{ background: COLORS.surface2 }}>
+          {emergency && (
+            <div className="p-3 rounded-[14px] text-[13px] w-full sm:w-auto" style={{ background: COLORS.surface2 }}>
               <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: COLORS.inkSoft }}>Emergency Contact</div>
-              <div className="font-medium mt-0.5">{patient.emergencyContact.name}{patient.emergencyContact.relation ? ` (${patient.emergencyContact.relation})` : ""}</div>
-              {patient.emergencyContact.phone && (
-                <a href={`tel:${patient.emergencyContact.phone}`} className="inline-flex items-center gap-1 text-[12.5px] font-medium mt-1" style={{ color: COLORS.primary }}>
-                  <PhoneCall size={12} /> {patient.emergencyContact.phone}
+              <div className="font-medium mt-0.5">{emergency.name}{emergency.relation ? ` (${emergency.relation})` : ""}</div>
+              {emergency.phone && (
+                <a href={`tel:${emergency.phone}`} className="inline-flex items-center gap-1 text-[12.5px] font-medium mt-1" style={{ color: COLORS.primary }}>
+                  <PhoneCall size={12} /> {emergency.phone}
                 </a>
               )}
             </div>
@@ -78,7 +90,7 @@ function AuthorizedPatientView({ entry }) {
 
       {permissions.medications && (
         <>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-3 gap-3">
             <StatTile label="Active Medications" value={(patient.medications || []).filter((m) => m.active).length} />
             <StatTile label="7d Adherence" value={adherence7 != null ? `${adherence7}%` : "—"} />
             <StatTile label="Missed Doses (14d)" value={missedRecent.length} accent={missedRecent.length ? COLORS.coral : undefined} />
@@ -91,9 +103,9 @@ function AuthorizedPatientView({ entry }) {
             ) : (
               <div className="space-y-2.5">
                 {schedule.map((s, idx) => (
-                  <div key={`${s.medId}-${s.time}-${idx}`} className="flex items-center justify-between py-2 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
-                    <div>
-                      <div className="text-[14px] font-medium">{s.name} · {s.dosage}</div>
+                  <div key={`${s.medId}-${s.time}-${idx}`} className="flex items-center justify-between gap-2 py-2 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
+                    <div className="min-w-0">
+                      <div className="text-[14px] font-medium truncate">{s.name} · {s.dosage}</div>
                       <div className="text-[12px]" style={{ color: COLORS.inkSoft }}>{to12h(s.time)}</div>
                     </div>
                     <StatusPill status={s.status} />
@@ -108,7 +120,7 @@ function AuthorizedPatientView({ entry }) {
               <PinnedCardHeader icon={AlertTriangle} label="Recent Missed-Dose Alerts" tint={COLORS.dangerSoft} fg={COLORS.coral} />
               <div className="space-y-2">
                 {missedRecent.slice(0, 6).map((l, i) => (
-                  <div key={l.id || i} className="text-[13px] flex items-center justify-between py-1.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
+                  <div key={l.id || i} className="text-[13px] flex flex-wrap items-center justify-between gap-2 py-1.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
                     <span className="font-medium">{l.medName} ({l.dosage})</span>
                     <span style={{ color: COLORS.coral }}>{fmtDate(l.date)} · {to12h(l.scheduledTime)}</span>
                   </div>
@@ -119,10 +131,24 @@ function AuthorizedPatientView({ entry }) {
         </>
       )}
 
+      {notifications.length > 0 && (
+        <Card className="p-5">
+          <PinnedCardHeader icon={Bell} label="Care Notifications & Alerts" tint={COLORS.warningSoft} fg={COLORS.amber} />
+          <div className="space-y-2">
+            {notifications.map((n, idx) => (
+              <div key={n.id || idx} className="flex items-start justify-between gap-3 py-2 border-b last:border-0 text-[13px]" style={{ borderColor: COLORS.hair }}>
+                <span>{n.message}</span>
+                <span className="text-[11.5px] flex-shrink-0" style={{ color: COLORS.inkSoft }}>{n.date}</span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
       {vitalKeys.length > 0 && (
         <Card className="p-5">
           <PinnedCardHeader icon={HeartPulse} label="Authorized Health Vitals" tint={COLORS.dangerSoft} fg={COLORS.coral} meta="Latest readings" />
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-3">
             {vitalKeys.map((key) => {
               const def = VITAL_METRICS[key];
               const series = metricSeries(patient, key, 30);
@@ -162,7 +188,36 @@ function AuthorizedPatientView({ entry }) {
         </div>
       )}
 
-      {permissions.records && patient.records && (
+      {showAppointments && (
+        <Card className="p-5">
+          <PinnedCardHeader icon={CalendarDays} label="Appointments" tint={COLORS.infoSoft} fg={COLORS.info} />
+          {patient.nextVisit && (
+            <div className="p-3.5 rounded-[14px] mb-3" style={{ background: COLORS.mint }}>
+              <div className="text-[11.5px] font-semibold uppercase tracking-wide" style={{ color: COLORS.primaryDark }}>Upcoming Visit</div>
+              <div className="text-[14.5px] font-semibold mt-0.5">
+                {patient.nextVisit.type || "Follow-up"}{patient.nextVisit.doctorName ? ` with ${patient.nextVisit.doctorName}` : ""}
+              </div>
+              <div className="text-[12.5px] mt-0.5" style={{ color: COLORS.inkSoft }}>
+                {fmtDateLong(patient.nextVisit.date)} at {to12h(patient.nextVisit.time)}
+                {patient.nextVisit.location ? ` · ${patient.nextVisit.location}` : ""}
+              </div>
+            </div>
+          )}
+          {(patient.appointmentHistory || []).length > 0 && (
+            <div className="space-y-2 text-[13px]">
+              <div className="font-semibold text-[12px]" style={{ color: COLORS.inkSoft }}>Recent Consultations</div>
+              {patient.appointmentHistory.slice(0, 3).map((ap, i) => (
+                <div key={ap.id || i} className="py-1.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
+                  <div className="font-medium">{ap.type || "Visit"} · {ap.date}</div>
+                  {ap.notes && <div className="text-[12px] mt-0.5" style={{ color: COLORS.inkSoft }}>{ap.notes}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {permissions.records && patient.records ? (
         <Card className="p-5">
           <PinnedCardHeader icon={FileText} label="Shared Medical Records" tint={COLORS.infoSoft} fg={COLORS.info} />
           <div className="grid sm:grid-cols-2 gap-4 text-[13px]">
@@ -179,6 +234,24 @@ function AuthorizedPatientView({ entry }) {
               )}
             </div>
           </div>
+          {(patient.records.labResults || []).length > 0 && (
+            <div className="mt-4 pt-3 border-t text-[13px]" style={{ borderColor: COLORS.hair }}>
+              <div className="font-semibold mb-1.5" style={{ color: COLORS.inkSoft }}>Recent Lab Results</div>
+              <div className="space-y-1">
+                {patient.records.labResults.slice(0, 4).map((l) => (
+                  <div key={l.id} className="flex justify-between gap-2">
+                    <span>{l.test}</span>
+                    <span className="font-medium">{l.result} {l.unit} ({l.date})</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+      ) : (
+        <Card className="p-4 flex items-center gap-2.5 text-[12.5px]" style={{ background: COLORS.surface2, color: COLORS.inkSoft }}>
+          <Lock size={14} className="flex-shrink-0" />
+          <span>Medical records are not shared for this patient according to their Care → Shared Health Data permissions.</span>
         </Card>
       )}
     </div>
@@ -199,16 +272,18 @@ export default function CaregiverHub({ data, offlineDemo }) {
         setPatients(list);
         const firstActive = list.find((p) => p.status === "active");
         if (firstActive && !selectedId) setSelectedId(firstActive.relationshipId);
-      } else if (offlineDemo && data?.patients?.[0]) {
-        const p = data.patients[0];
-        setPatients([{
-          relationshipId: "offline-demo-caregiver",
+      } else if (offlineDemo && data?.patients?.length) {
+        const demoList = data.patients.slice(0, 2).map((p, idx) => ({
+          relationshipId: `offline-demo-caregiver-${p.id}`,
           status: "active",
           patientName: p.name,
-          permissions: { medications: true, vitals: true, glucose: true, activity: false, sleep: false, nutrition: false, records: false },
+          permissions: idx === 0
+            ? { medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: false, records: true, appointments: true }
+            : { medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: false, appointments: true },
           data: p,
-        }]);
-        setSelectedId("offline-demo-caregiver");
+        }));
+        setPatients(demoList);
+        setSelectedId(demoList[0].relationshipId);
       } else {
         setPatients([]);
       }
