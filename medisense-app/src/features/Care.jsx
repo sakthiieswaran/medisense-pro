@@ -1113,7 +1113,7 @@ function Sharing({ patient, updatePatient, onOpenInvitations, onRelationshipChan
       )}
 
       {shares.length === 0 && remoteCaregivers.length === 0 && remoteDoctors.length === 0 ? (
-        <Card className="p-5"><EmptyState icon={ShieldCheck} title="No shared access yet" body="Invite a caregiver above or grant access to your doctor." /></Card>
+        <Card className="p-5"><EmptyState icon={ShieldCheck} title="No shared access yet" body="Invite a caregiver above, or accept a clinician's invitation in Doctor Invitations." /></Card>
       ) : shares.map((s) => (
         <Card key={s.id} className="p-5 mb-4">
           <div className="flex items-center justify-between mb-3">
@@ -1175,7 +1175,7 @@ export default function CareHub({ data, setData, patient, updatePatient, initial
   return (
     <div>
       <Heading size={26} className="mb-4">Care Coordination</Heading>
-      <div className="flex gap-1.5 overflow-x-auto pb-2 mb-5 -mx-1 px-1" style={{ scrollbarWidth: "none" }}>
+      <div className="flex md:flex-wrap gap-1.5 overflow-x-auto md:overflow-visible pb-2 mb-5 -mx-1 px-1" style={{ scrollbarWidth: "none" }}>
         {TABS.map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;

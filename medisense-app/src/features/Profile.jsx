@@ -410,9 +410,53 @@ export function AccountSyncCard({ data, setData }) {
   );
 }
 
+/* ------------ Connected Doctors helper ------------- */
+
+function useConnectedDoctors(patient) {
+  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  useEffect(() => {
+    setConnectedDoctors(getConnectedDoctors(patient));
+    if (!isAccountConnected()) return;
+    let active = true;
+    fetchSharedDoctors()
+      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [patient]);
+  return connectedDoctors;
+}
+
+function ConnectedDoctorsSection({ connectedDoctors }) {
+  return (
+    <SectionCard icon={User} title={connectedDoctors.length > 1 ? "Connected Doctors" : "Connected Doctor"}>
+      {connectedDoctors.length === 0 ? (
+        <div className="text-[13px]" style={{ color: COLORS.inkSoft }}>
+          No doctor connected. Review invitations in <span className="font-medium" style={{ color: COLORS.ink }}>Care → Doctor Invitations</span> to grant access.
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {connectedDoctors.map((doc) => (
+            <div key={doc.doctorId || doc.id || doc.name} className="text-[13px]">
+              <div className="text-[13.5px] font-medium">
+                {doc.name}{doc.specialty ? ` · ${doc.specialty}` : ""}
+              </div>
+              {(doc.clinic || doc.credentials || doc.email) && (
+                <div className="text-[12.5px] mt-0.5" style={{ color: COLORS.inkSoft }}>
+                  {[doc.clinic, doc.credentials, doc.email].filter(Boolean).join(" · ")}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </SectionCard>
+  );
+}
+
 /* ------------ ProfileHub ------------- */
 
 export function ProfileHub({ data, setData, patient, updatePatient }) {
+  const connectedDoctors = useConnectedDoctors(patient);
   const latestWeight = (patient.healthRecords || []).filter((r) => r.weight != null).slice(-1)[0]?.weight ?? "";
   const [form, setForm] = useState(patient);
   const [goals, setGoals] = useState(patient.goals || {});
@@ -641,6 +685,8 @@ export function ProfileHub({ data, setData, patient, updatePatient }) {
         )}
       </SectionCard>
 
+      <ConnectedDoctorsSection connectedDoctors={connectedDoctors} />
+
       <button onClick={() => save("Profile")} className="text-[13.5px] font-medium px-5 py-3 rounded-[12px] text-white hover:opacity-90 transition-opacity" style={{ background: COLORS.primary }}>
         Save all changes
       </button>
@@ -657,16 +703,7 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
     await updatePatient(patient.id, (p) => ({ ...p, notificationPrefs: { ...(p.notificationPrefs || prefs), [k]: !(p.notificationPrefs || prefs)[k] } }));
   };
   const current = patient.notificationPrefs || prefs;
-  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
-  useEffect(() => {
-    setConnectedDoctors(getConnectedDoctors(patient));
-    if (!isAccountConnected()) return;
-    let active = true;
-    fetchSharedDoctors()
-      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
-      .catch(() => {});
-    return () => { active = false; };
-  }, [patient]);
+  const connectedDoctors = useConnectedDoctors(patient);
 
   const [perm, setPerm] = useState(() => getNotificationPermission());
   const [pushBusy, setPushBusy] = useState(false);
@@ -831,28 +868,7 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
       {/* Account sync */}
       <AccountSyncCard data={data} setData={setData} />
 
-      <SectionCard icon={User} title={connectedDoctors.length > 1 ? "Connected Doctors" : "Connected Doctor"}>
-        {connectedDoctors.length === 0 ? (
-          <div className="text-[13px]" style={{ color: COLORS.inkSoft }}>
-            No doctor connected. Review invitations in <span className="font-medium" style={{ color: COLORS.ink }}>Care → Doctor Invitations</span> to grant access.
-          </div>
-        ) : (
-          <div className="space-y-2.5">
-            {connectedDoctors.map((doc) => (
-              <div key={doc.doctorId || doc.id || doc.name} className="text-[13px]">
-                <div className="text-[13.5px] font-medium">
-                  {doc.name}{doc.specialty ? ` · ${doc.specialty}` : ""}
-                </div>
-                {(doc.clinic || doc.credentials || doc.email) && (
-                  <div className="text-[12.5px] mt-0.5" style={{ color: COLORS.inkSoft }}>
-                    {[doc.clinic, doc.credentials, doc.email].filter(Boolean).join(" · ")}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </SectionCard>
+      <ConnectedDoctorsSection connectedDoctors={connectedDoctors} />
     </div>
   );
 }
