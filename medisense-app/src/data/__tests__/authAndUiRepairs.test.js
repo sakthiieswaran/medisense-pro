@@ -232,4 +232,27 @@ describe("Standalone auth hardening & frontend utility repairs", () => {
     expect(events.some((e) => e.id === "r2-hr")).toBe(true);
     expect(events.some((e) => e.id === "r2-bp")).toBe(true);
   });
+
+  it("bumps sw.js cache version, bypasses HTTP cache on HTML navigations, enforces no-cache on index in vercel.json, and renders read receipts", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const appDir = path.resolve(import.meta.dirname, "../../../");
+    const rootDir = path.resolve(appDir, "..");
+
+    const swSrc = fs.readFileSync(path.join(appDir, "public/sw.js"), "utf8");
+    expect(swSrc).toContain('CACHE_NAME = "medisense-cache-v4"');
+    expect(swSrc).toContain('cache: "no-store"');
+    expect(swSrc).not.toContain('APP_SHELL = ["/",');
+
+    const rootVercel = JSON.parse(fs.readFileSync(path.join(rootDir, "vercel.json"), "utf8"));
+    const htmlRule = rootVercel.headers.find((h) => h.source === "/index.html");
+    const rootRule = rootVercel.headers.find((h) => h.source === "/");
+    expect(htmlRule?.headers?.[0]?.value).toContain("no-store");
+    expect(rootRule?.headers?.[0]?.value).toContain("no-store");
+
+    const msgSrc = fs.readFileSync(path.join(appDir, "src/features/Messaging.jsx"), "utf8");
+    expect(msgSrc).toContain("CheckCheck");
+    expect(msgSrc).toContain("Read");
+    expect(msgSrc).toContain("Sent");
+  });
 });

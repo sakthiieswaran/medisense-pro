@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { Send, MessageCircle } from "lucide-react";
+import { Send, MessageCircle, Check, CheckCheck } from "lucide-react";
 import { COLORS, Card, EmptyState, uid, todayISO, to12h, toast } from "../shared.jsx";
 import { fetchMessages, sendChatMessage, markMessagesRead, isConnected } from "../apiStorage.js";
 
@@ -113,7 +113,17 @@ export function MessageThread({ patient, updatePatient, viewerSender, otherName,
                   style={m.sender === viewerSender ? { background: COLORS.primary, color: "white" } : { background: COLORS.surface2, color: COLORS.ink }}>
                   {m.text}
                 </div>
-                <div className={`text-[11px] mt-1 ${m.sender === viewerSender ? "text-right" : ""}`} style={{ color: COLORS.inkFaint }}>{to12h(m.time)}</div>
+                <div className={`text-[11px] mt-1 flex items-center gap-1.5 ${m.sender === viewerSender ? "justify-end" : "justify-start"}`} style={{ color: COLORS.inkFaint }}>
+                  <span>{to12h(m.time)}</span>
+                  {m.sender === viewerSender && (
+                    <span
+                      className="inline-flex items-center gap-0.5 font-medium"
+                      style={{ color: m.read ? COLORS.primary : COLORS.inkFaint }}
+                    >
+                      {m.read ? <><CheckCheck size={12} /> Read</> : <><Check size={12} /> Sent</>}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           ))

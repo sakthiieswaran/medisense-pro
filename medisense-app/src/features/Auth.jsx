@@ -687,18 +687,18 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo, sessionNotic
                         setEmail(demo.email);
                         setPassword("demo1234");
                       }}
-                      className="flex items-center justify-between sm:justify-center gap-1.5 px-3 py-2 rounded-[10px] text-[12px] font-medium border hover:opacity-85 transition-opacity"
+                      className="flex flex-col items-center justify-center gap-0.5 px-2.5 py-2 rounded-[10px] text-[12px] font-medium border hover:opacity-85 transition-opacity"
                       style={{
                         background: "var(--color-surface-2)",
                         borderColor: "var(--color-hair)",
                         color: "var(--color-ink)",
                       }}
                     >
-                      <span className="inline-flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
                         <Icon size={12} style={{ color: "var(--color-primary)" }} />
                         <span>{demo.label}</span>
                       </span>
-                      <span className="text-[11px]" style={{ color: "var(--color-ink-soft)" }}>
+                      <span className="text-[11px] whitespace-nowrap" style={{ color: "var(--color-ink-soft)" }}>
                         {demo.roleLabel}
                       </span>
                     </button>

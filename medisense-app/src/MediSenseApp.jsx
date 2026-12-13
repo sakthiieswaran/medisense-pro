@@ -9,7 +9,7 @@ import {
 import { buildSeedData } from "./data/seed.js";
 import {
   whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, isConnected, API_BASE,
-  checkSessionValidity, touchSessionActivity, expireSession, subscribeAuthSync, initSessionMeta,
+  checkSessionValidity, touchSessionActivity, expireSession, subscribeAuthSync, initSessionMeta, getSessionMeta,
 } from "./apiStorage.js";
 import { startForegroundReminderLoop } from "./lib/pushNotifications.js";
 
@@ -433,7 +433,8 @@ export default function MediSenseApp() {
                   patientId: saved?.patientId,
                   offlineDemo: Boolean(user.offline),
                 });
-                touchSessionActivity();
+                if (!getSessionMeta()) initSessionMeta(user);
+                else touchSessionActivity();
                 setAuthChecking(false);
                 return;
               }
@@ -453,6 +454,8 @@ export default function MediSenseApp() {
                     patientId: saved?.patientId,
                     offlineDemo: Boolean(cached.offline),
                   });
+                  if (!getSessionMeta()) initSessionMeta(cached);
+                  else touchSessionActivity();
                   setAuthChecking(false);
                   return;
                 }
@@ -468,7 +471,8 @@ export default function MediSenseApp() {
               if (validity.valid) {
                 await loadForActiveUser();
                 setSession(parsed);
-                touchSessionActivity();
+                if (!getSessionMeta()) initSessionMeta({ id: parsed.userId });
+                else touchSessionActivity();
               } else {
                 setSessionNotice(validity.message);
                 try { await window.storage.delete(SESSION_KEY); } catch {}

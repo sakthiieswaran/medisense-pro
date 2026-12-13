@@ -71,11 +71,11 @@ function greeting() {
 function HealthSnapshotCard({ patient, favoriteMetrics, goTo }) {
   return (
     <Card className="p-5">
-      <div className="flex items-center justify-between mb-4">
-        <PinnedCardHeader icon={HeartPulse} label="Health Snapshot" tint={COLORS.dangerSoft} fg={COLORS.coral} meta="Today" />
+      <div className="flex items-start justify-between gap-3 mb-1">
+        <PinnedCardHeader icon={HeartPulse} label="Health Snapshot" tint={COLORS.dangerSoft} fg={COLORS.coral} />
         <button
           onClick={() => goTo("health")}
-          className="flex items-center gap-1 text-[12px] font-medium hover:underline focus:outline-none"
+          className="inline-flex items-center gap-1 text-[12px] font-medium hover:underline focus:outline-none flex-shrink-0 whitespace-nowrap mt-0.5"
           style={{ color: COLORS.primary }}
         >
           View all <ExternalLink size={11} />
@@ -84,7 +84,7 @@ function HealthSnapshotCard({ patient, favoriteMetrics, goTo }) {
       {favoriteMetrics.length === 0 ? (
         <EmptyState icon={HeartPulse} title="No metrics selected" body="Choose favorite metrics in Customize Today to see them here." />
       ) : (
-        <div className="grid grid-cols-1 min-[440px]:grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+        <div className="grid grid-cols-1 min-[440px]:grid-cols-2 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3">
           {favoriteMetrics.map((key) => {
             const def = VITAL_METRICS[key];
             if (!def) return null;
@@ -139,7 +139,7 @@ function MedicationsTodayCard({ patient, updatePatient, goTo }) {
 
   return (
     <Card className="p-5">
-      <PinnedCardHeader icon={Pill} label="Today's Medications" tint={COLORS.mint} fg={COLORS.primaryDark} meta={`${adherence}% · 7d adherence`} />
+      <PinnedCardHeader icon={Pill} label="Today's Medications" tint={COLORS.mint} fg={COLORS.primaryDark} meta={`${adherence}% · 7d`} />
 
       {rows.length === 0 ? (
         <EmptyState icon={Pill} title="No medications scheduled" body="Add a medication to start tracking doses." />

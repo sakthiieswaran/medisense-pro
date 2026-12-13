@@ -338,6 +338,19 @@ export function AccountSyncCard({ data, setData }) {
             </button>
           </div>
         </div>
+      ) : !API_BASE ? (
+        <div
+          className="rounded-[14px] p-3.5 text-[12.5px] leading-relaxed"
+          style={{ background: COLORS.surface2, color: COLORS.inkSoft }}
+        >
+          <div className="font-semibold mb-1" style={{ color: COLORS.ink }}>
+            Standalone Browser Mode active
+          </div>
+          Cross-device cloud sync is unavailable until a persistent MediSense backend server is configured via{" "}
+          <code className="font-mono text-[11.5px] px-1 py-0.5 rounded" style={{ background: COLORS.card }}>VITE_API_URL</code>.
+          Your data stays safely stored locally on this browser and can be backed up as JSON under{" "}
+          <span className="font-medium" style={{ color: COLORS.ink }}>Privacy &amp; Data → Export</span>.
+        </div>
       ) : (
         <div>
           <div className="flex mb-3 rounded-[14px] p-1 gap-1" style={{ background: COLORS.mint }}>

@@ -1,7 +1,7 @@
-// MediSense service worker — offline app-shell caching + Web Push notifications.
+// MediSense service worker — network-first HTML navigation, asset caching + Web Push.
 
-const CACHE_NAME = "medisense-cache-v2";
-const APP_SHELL = ["/", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "medisense-cache-v4";
+const APP_SHELL = ["/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -24,11 +24,15 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
+  // Always bypass HTTP cache for HTML navigations so users receive the latest deployment
   if (request.mode === "navigate") {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: "no-store" })
         .then((res) => {
-          caches.open(CACHE_NAME).then((cache) => cache.put("/", res.clone())).catch(() => {});
+          const ct = res.headers.get("content-type") || "";
+          if (res.ok && ct.includes("text/html")) {
+            caches.open(CACHE_NAME).then((cache) => cache.put("/", res.clone())).catch(() => {});
+          }
           return res;
         })
         .catch(() => caches.match("/"))
@@ -41,7 +45,11 @@ self.addEventListener("fetch", (event) => {
       if (cached) return cached;
       return fetch(request)
         .then((res) => {
-          if (res.ok) caches.open(CACHE_NAME).then((cache) => cache.put(request, res.clone())).catch(() => {});
+          const ct = res.headers.get("content-type") || "";
+          const isAssetFallbackHtml = url.pathname.startsWith("/assets/") && ct.includes("text/html");
+          if (res.ok && !isAssetFallbackHtml) {
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, res.clone())).catch(() => {});
+          }
           return res;
         })
         .catch(() => cached);
