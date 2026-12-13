@@ -10,6 +10,11 @@
 
 const DEV_FALLBACK_API_BASE = import.meta.env.PROD ? "" : "http://localhost:4000";
 
+function isLocalHostname(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
 export function resolveApiBase(
   env = import.meta.env || {},
   win = typeof window !== "undefined" ? window : undefined,
@@ -25,7 +30,17 @@ export function resolveApiBase(
       : typeof env?.VITE_API_BASE_URL === "string" && env.VITE_API_BASE_URL.trim()
         ? env.VITE_API_BASE_URL.trim().replace(/\/+$/, "")
         : "";
-  if (configured) return configured;
+  if (configured) {
+    // Safety guard: never allow an accidentally bundled localhost VITE_API_URL to run on a remote production hostname
+    try {
+      const targetUrl = new URL(configured);
+      const pageHost = win?.location?.hostname;
+      if (pageHost && !isLocalHostname(pageHost) && isLocalHostname(targetUrl.hostname)) {
+        return "";
+      }
+    } catch {}
+    return configured;
+  }
   if (env?.PROD) return "";
   return devFallback;
 }
@@ -261,6 +276,7 @@ function clearAuthCredentials({ clearPhiCache = true, userId = null } = {}) {
   setToken(null);
   setCachedUser(null);
   saveSessionMeta(null);
+  clearSyncState();
   if (clearPhiCache) {
     clearScopedUserStorage(prevUser);
   }
@@ -785,16 +801,128 @@ export async function deleteAccount(password) {
 
 /* ------------------------------- data storage ------------------------------ */
 
+const SYNC_STATUS_KEY = "medisense_sync_meta";
+let syncListeners = [];
+
+export function getSyncState() {
+  try {
+    return JSON.parse(localStorage.getItem(SYNC_STATUS_KEY) || "null") || {
+      status: isConnected() ? "synced" : "local",
+      lastSyncedAt: null,
+      serverUpdatedAt: null,
+      conflict: null,
+      error: null,
+    };
+  } catch {
+    return { status: "local", lastSyncedAt: null, serverUpdatedAt: null, conflict: null, error: null };
+  }
+}
+
+export function setSyncState(patch) {
+  const next = { ...getSyncState(), ...patch };
+  try {
+    localStorage.setItem(SYNC_STATUS_KEY, JSON.stringify(next));
+  } catch {}
+  syncListeners.forEach((fn) => fn(next));
+  return next;
+}
+
+export function clearSyncState() {
+  try {
+    localStorage.removeItem(SYNC_STATUS_KEY);
+  } catch {}
+  const reset = { status: "local", lastSyncedAt: null, serverUpdatedAt: null, conflict: null, error: null };
+  syncListeners.forEach((fn) => fn(reset));
+}
+
+export function subscribeSyncStatus(cb) {
+  syncListeners.push(cb);
+  return () => {
+    syncListeners = syncListeners.filter((fn) => fn !== cb);
+  };
+}
+
 export async function remoteGet(key) {
   if (!API_BASE) throw new Error("No backend configured");
-  return authFetch(`/api/data/${encodeURIComponent(key)}`);
+  const res = await authFetch(`/api/data/${encodeURIComponent(key)}`);
+  if (key === "medisense_state_v2" && res?.updatedAt) {
+    setSyncState({
+      status: "synced",
+      lastSyncedAt: new Date().toISOString(),
+      serverUpdatedAt: res.updatedAt,
+      conflict: null,
+      error: null,
+    });
+  }
+  return res;
 }
-export async function remoteSet(key, value) {
+const kvWriteQueue = new Map();
+
+export function remoteSet(key, value, options = {}) {
+  const prev = kvWriteQueue.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(() => _executeRemoteSet(key, value, options));
+  kvWriteQueue.set(key, next);
+  return next;
+}
+
+async function _executeRemoteSet(key, value, { baseUpdatedAt, forceOverwrite = false } = {}) {
   if (!API_BASE) throw new Error("No backend configured");
-  return authFetch(`/api/data/${encodeURIComponent(key)}`, {
+  const effectiveBase = baseUpdatedAt !== undefined ? baseUpdatedAt : getSyncState().serverUpdatedAt;
+  if (key === "medisense_state_v2") {
+    setSyncState({ status: "syncing", error: null });
+  }
+  const token = getToken();
+  if (!token) throw new Error("Not signed in to an account");
+  const res = await fetch(`${API_BASE}/api/data/${encodeURIComponent(key)}`, {
     method: "PUT",
-    body: JSON.stringify({ value }),
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      value,
+      ...(effectiveBase ? { baseUpdatedAt: effectiveBase } : {}),
+      ...(forceOverwrite ? { forceOverwrite: true } : {}),
+    }),
   });
+  let body = {};
+  try { body = await res.json(); } catch {}
+  if (res.status === 409 && body.code === "SYNC_CONFLICT") {
+    if (key === "medisense_state_v2") {
+      setSyncState({
+        status: "conflict",
+        error: body.error,
+        conflict: {
+          serverUpdatedAt: body.serverUpdatedAt,
+          serverValue: body.serverValue,
+          localValue: value,
+        },
+      });
+    }
+    const err = new Error(body.error || "Sync conflict detected");
+    err.status = 409;
+    err.code = "SYNC_CONFLICT";
+    err.serverUpdatedAt = body.serverUpdatedAt;
+    err.serverValue = body.serverValue;
+    throw err;
+  }
+  if (!res.ok) {
+    handleAuthExpired(res.status, body.error);
+    if (key === "medisense_state_v2") {
+      setSyncState({ status: "error", error: body.error || `Sync failed (${res.status})` });
+    }
+    const err = new Error(body.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
+  }
+  if (key === "medisense_state_v2") {
+    setSyncState({
+      status: "synced",
+      lastSyncedAt: body.syncedAt || new Date().toISOString(),
+      serverUpdatedAt: body.updatedAt || body.syncedAt || new Date().toISOString(),
+      conflict: null,
+      error: null,
+    });
+  }
+  return body;
 }
 export async function remoteDelete(key) {
   if (!API_BASE) throw new Error("No backend configured");
@@ -879,76 +1007,117 @@ export async function deleteDocument(id) {
 
 /* ----------------------------------- AI ------------------------------------ */
 
-export async function askAI({ messages, patientContext, stream = true, onChunk }) {
-  if (isStandaloneMode()) {
-    const err = new Error("Gemini AI assistant requires a live MediSense backend server with GEMINI_API_KEY configured.");
-    err.code = "AI_NOT_CONFIGURED";
-    throw err;
-  }
+export async function askAI({ messages, patientContext = "", targetPatientId = null, stream = true, onChunk }) {
   const token = getToken();
   if (!token) {
-    const err = new Error("Connect to the MediSense server (sign in with an account) to use AI Insights.");
+    const err = new Error("Sign in to MediSense to ask the AI Health Assistant.");
     err.code = "NOT_SIGNED_IN";
     throw err;
   }
 
-  const res = await fetch(`${API_BASE}/api/ai-chat`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ messages, patientContext, stream }),
-  });
+  const endpoint = `${API_BASE || ""}/api/ai-chat`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 28000);
+
+  let res;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ messages, patientContext, targetPatientId, stream }),
+      signal: controller.signal,
+    });
+  } catch (networkErr) {
+    clearTimeout(timer);
+    if (networkErr?.name === "AbortError") {
+      const err = new Error("The AI assistant request timed out. Please retry.");
+      err.code = "AI_TIMEOUT";
+      throw err;
+    }
+    const err = new Error("Could not reach the MediSense AI server. Check your connection or backend server.");
+    err.code = "AI_UNREACHABLE";
+    throw err;
+  }
 
   if (!res.ok) {
+    clearTimeout(timer);
     let body = {};
     try {
       body = await res.json();
     } catch {}
+    if (res.status === 404 || res.status === 405) {
+      const err = new Error(
+        "AI endpoint is not configured on this static host. Configure GEMINI_API_KEY in Vercel or connect to your MediSense backend server (VITE_API_URL)."
+      );
+      err.status = res.status;
+      err.code = "AI_NOT_CONFIGURED";
+      throw err;
+    }
     handleAuthExpired(res.status, body.error);
     const err = new Error(body.error || `AI request failed (${res.status})`);
     err.status = res.status;
-    err.code = body.code;
+    err.code = body.code || (res.status === 429 ? "AI_RATE_LIMITED" : res.status === 504 ? "AI_TIMEOUT" : "AI_ERROR");
     throw err;
   }
 
-  const contentType = res.headers.get("content-type") || "";
+  const contentType = res.headers?.get?.("content-type") || "";
   if (stream && contentType.includes("text/event-stream") && res.body) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let fullText = "";
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n\n");
-      buffer = lines.pop() || "";
-      for (const block of lines) {
-        const line = block.trim();
-        if (!line.startsWith("data:")) continue;
-        try {
-          const evt = JSON.parse(line.slice(5).trim());
-          if (evt.error) throw new Error(evt.error);
-          if (evt.chunk) {
-            fullText += evt.chunk;
-            onChunk?.(fullText);
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n\n");
+        buffer = lines.pop() || "";
+        for (const block of lines) {
+          const line = block.trim();
+          if (!line.startsWith("data:")) continue;
+          try {
+            const evt = JSON.parse(line.slice(5).trim());
+            if (evt.error) {
+              const e = new Error(evt.error);
+              e.code = evt.code || "AI_ERROR";
+              throw e;
+            }
+            if (evt.chunk) {
+              fullText += evt.chunk;
+              onChunk?.(fullText);
+            }
+            if (evt.done && evt.text) {
+              fullText = evt.text;
+            }
+          } catch (err) {
+            if (err instanceof Error && !err.message.includes("JSON")) throw err;
           }
-          if (evt.done && evt.text) {
-            fullText = evt.text;
-          }
-        } catch (err) {
-          if (err instanceof Error && !err.message.includes("JSON")) throw err;
         }
       }
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!fullText.trim()) {
+      const err = new Error("AI assistant returned an empty response. Please retry.");
+      err.code = "INVALID_AI_RESPONSE";
+      throw err;
     }
     return fullText;
   }
 
-  const json = await res.json();
-  return json.text || "";
+  clearTimeout(timer);
+  const json = await res.json().catch(() => ({}));
+  if (!json.text) {
+    const err = new Error("AI assistant returned an invalid response. Please retry.");
+    err.code = "INVALID_AI_RESPONSE";
+    throw err;
+  }
+  return json.text;
 }
 
 export async function summarizeReport(title, content) {
@@ -956,6 +1125,68 @@ export async function summarizeReport(title, content) {
     method: "POST",
     body: JSON.stringify({ title, content }),
   });
+}
+
+/* ----------------------------- mental wellbeing ---------------------------- */
+
+export async function fetchWellbeingEntries(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.q) qs.set("q", params.q);
+  if (params.mood) qs.set("mood", params.mood);
+  if (params.from) qs.set("from", params.from);
+  if (params.to) qs.set("to", params.to);
+  const tail = qs.toString() ? `?${qs.toString()}` : "";
+  return authFetch(`/api/wellbeing${tail}`);
+}
+
+export async function createWellbeingEntry(payload) {
+  const res = await authFetch("/api/wellbeing", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  if (res?.kvUpdatedAt) {
+    setSyncState({
+      status: "synced",
+      lastSyncedAt: new Date().toISOString(),
+      serverUpdatedAt: res.kvUpdatedAt,
+      conflict: null,
+      error: null,
+    });
+  }
+  return res;
+}
+
+export async function updateWellbeingEntry(id, payload) {
+  const res = await authFetch(`/api/wellbeing/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+  if (res?.kvUpdatedAt) {
+    setSyncState({
+      status: "synced",
+      lastSyncedAt: new Date().toISOString(),
+      serverUpdatedAt: res.kvUpdatedAt,
+      conflict: null,
+      error: null,
+    });
+  }
+  return res;
+}
+
+export async function deleteWellbeingEntry(id) {
+  const res = await authFetch(`/api/wellbeing/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  if (res?.kvUpdatedAt) {
+    setSyncState({
+      status: "synced",
+      lastSyncedAt: new Date().toISOString(),
+      serverUpdatedAt: res.kvUpdatedAt,
+      conflict: null,
+      error: null,
+    });
+  }
+  return res;
 }
 
 /* -------------------------------- caregivers ------------------------------- */
@@ -1132,10 +1363,26 @@ export async function cancelAppointment(id) {
 /* ------------------------------ interactions ------------------------------- */
 
 export async function checkInteractionsServer(payload) {
-  return authFetch("/api/interactions/check", {
+  const token = getToken();
+  const endpoint = `${API_BASE || ""}/api/interactions/check`;
+  const res = await fetch(endpoint, {
     method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
     body: JSON.stringify(payload),
   });
+  let body = {};
+  try { body = await res.json(); } catch {}
+  if (!res.ok) {
+    handleAuthExpired(res.status, body.error);
+    const err = new Error(body.error || `Interaction check failed (${res.status})`);
+    err.status = res.status;
+    err.code = body.code;
+    throw err;
+  }
+  return body;
 }
 
 /* ---------------------------------- push ----------------------------------- */

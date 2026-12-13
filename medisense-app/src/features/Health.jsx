@@ -2,17 +2,20 @@ import React, { useState, useMemo, useEffect } from "react";
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceArea } from "recharts";
 import {
   HeartPulse, Activity as ActivityIcon, Moon, Apple, Ruler, Wind, Footprints, Smile,
-  ChevronLeft, Plus, Droplets, Gauge, Thermometer, Clock, History as HistoryIcon, TrendingUp,
-  Pencil, Trash2, ArrowUp, ArrowDown, Minus,
+  ChevronLeft, ChevronRight, Plus, Droplets, Gauge, Thermometer, Clock, History as HistoryIcon, TrendingUp,
+  Pencil, Trash2, ArrowUp, ArrowDown, Minus, Lock, Search as SearchIcon, CalendarDays, Sparkles,
 } from "lucide-react";
 import {
-  COLORS, Card, Heading, EmptyState, Field, Select, SegmentedControl, TrendPill, StatChip,
+  COLORS, Card, Heading, EmptyState, Field, Select, SegmentedControl, TrendPill, StatChip, ConfirmButton,
   IconBadge, RingProgress, uid, todayISO, addDays, toast, round1, computeBMI, bmiCategory,
 } from "../shared.jsx";
 import {
   VITAL_METRICS, metricSeries, seriesStats, metricStatus, computeTrend, CATEGORIES,
   timelineEvents, healthTrendSummaries,
 } from "../data/healthRecords.js";
+import {
+  isConnected, fetchWellbeingEntries, createWellbeingEntry, updateWellbeingEntry, deleteWellbeingEntry,
+} from "../apiStorage.js";
 
 /* =========================================================================
    Health module
@@ -902,48 +905,619 @@ function MobilitySection({ patient }) {
   );
 }
 
+const MOOD_META = {
+  "Very good": { score: 5, short: "VG", bg: COLORS.successSoft, fg: COLORS.success },
+  Good: { score: 4, short: "G", bg: COLORS.mint, fg: COLORS.primaryDark },
+  Neutral: { score: 3, short: "N", bg: COLORS.surface2, fg: COLORS.inkSoft },
+  Low: { score: 2, short: "L", bg: COLORS.warningSoft, fg: COLORS.amber },
+  "Very low": { score: 1, short: "VL", bg: COLORS.dangerSoft, fg: COLORS.coral },
+};
+const MOOD_LIST = ["Very good", "Good", "Neutral", "Low", "Very low"];
+
+function currentTimeHHMM() {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
 function MentalWellbeingSection({ patient, updatePatient }) {
+  const [selectedDate, setSelectedDate] = useState(todayISO());
+  const [selectedMood, setSelectedMood] = useState("Good");
+  const [stressLevel, setStressLevel] = useState(2);
+  const [mindfulMinutes, setMindfulMinutes] = useState(10);
   const [journal, setJournal] = useState("");
-  const recent = (patient.mentalWellbeing || []).slice(-7).reverse();
-  const logMood = async (mood) => {
-    await updatePatient(patient.id, (p) => ({ ...p, mentalWellbeing: [...(p.mentalWellbeing || []), { id: uid(), date: todayISO(), mood, stressLevel: null, mindfulMinutes: 0, journal: "" }] }));
-    toast("Mood logged");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [moodFilter, setMoodFilter] = useState("all");
+  const [rangeFilter, setRangeFilter] = useState("30");
+  const [editingId, setEditingId] = useState(null);
+  const [editDraft, setEditDraft] = useState({ mood: "", journal: "", stressLevel: "" });
+  const [saving, setSaving] = useState(false);
+
+  const [calMonth, setCalMonth] = useState(() => {
+    const d = new Date();
+    return { y: d.getFullYear(), m: d.getMonth() };
+  });
+
+  // Sync from dedicated backend /api/wellbeing table on mount when connected
+  useEffect(() => {
+    if (!isConnected()) return;
+    let active = true;
+    fetchWellbeingEntries()
+      .then((res) => {
+        if (!active || !Array.isArray(res?.entries)) return;
+        const localCount = (patient.mentalWellbeing || []).length;
+        if (res.entries.length > 0 || localCount === 0) {
+          const ordered = [...res.entries].reverse();
+          if (ordered.length !== localCount) {
+            updatePatient(patient.id, (p) => ({ ...p, mentalWellbeing: ordered }));
+          }
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [patient.id]);
+
+  const entries = useMemo(() => {
+    return [...(patient.mentalWellbeing || [])].sort((a, b) => {
+      const ka = `${a.date || ""}|${a.time || ""}|${a.createdAt || ""}`;
+      const kb = `${b.date || ""}|${b.time || ""}|${b.createdAt || ""}`;
+      return ka < kb ? 1 : -1;
+    });
+  }, [patient.mentalWellbeing]);
+
+  const todayMoodEntry = useMemo(
+    () => entries.find((e) => e.date === todayISO() && e.mood),
+    [entries]
+  );
+
+  const dailyMoodMap = useMemo(() => {
+    const map = new Map();
+    for (const e of entries) {
+      if (e.date && e.mood && !map.has(e.date)) map.set(e.date, e);
+    }
+    return map;
+  }, [entries]);
+
+  const moodDistribution = useMemo(() => {
+    const counts = Object.fromEntries(MOOD_LIST.map((m) => [m, 0]));
+    for (const e of entries) {
+      if (e.mood && counts[e.mood] !== undefined) counts[e.mood] += 1;
+    }
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    return { counts, total };
+  }, [entries]);
+
+  const trendChartData = useMemo(() => {
+    const cutoff = addDays(todayISO(), -30);
+    return [...dailyMoodMap.values()]
+      .filter((e) => e.date >= cutoff)
+      .sort((a, b) => (a.date > b.date ? 1 : -1))
+      .map((e) => ({
+        date: e.date.slice(5),
+        score: MOOD_META[e.mood]?.score || 3,
+        mood: e.mood,
+      }));
+  }, [dailyMoodMap]);
+
+  const observations = useMemo(() => {
+    const out = [];
+    const last7 = [...dailyMoodMap.values()].filter((e) => e.date >= addDays(todayISO(), -7));
+    if (last7.length >= 2) {
+      const avg = last7.reduce((s, e) => s + (MOOD_META[e.mood]?.score || 3), 0) / last7.length;
+      const topLabel = avg >= 4.2 ? "Very good" : avg >= 3.4 ? "Good" : avg >= 2.5 ? "Neutral" : "Low";
+      out.push(`Over the last 7 days (${last7.length} logged days), your check-ins leaned ${topLabel} (avg ${round1(avg)}/5).`);
+    }
+    const goodDates = new Set(entries.filter((e) => e.mood === "Very good" || e.mood === "Good").map((e) => e.date));
+    const sleepGood = (patient.sleep || []).filter((s) => goodDates.has(s.date) && s.durationMin > 0);
+    if (sleepGood.length >= 2) {
+      const avgSleep = round1(sleepGood.reduce((a, s) => a + s.durationMin, 0) / sleepGood.length / 60);
+      out.push(`On days rated Good or Very good, your recorded sleep averaged ${avgSleep}h.`);
+    }
+    const prevWeek = [...dailyMoodMap.values()].filter((e) => e.date < addDays(todayISO(), -7) && e.date >= addDays(todayISO(), -14));
+    if (last7.length >= 2 && prevWeek.length >= 2) {
+      const a7 = last7.reduce((s, e) => s + (MOOD_META[e.mood]?.score || 3), 0) / last7.length;
+      const aPrev = prevWeek.reduce((s, e) => s + (MOOD_META[e.mood]?.score || 3), 0) / prevWeek.length;
+      if (a7 - aPrev >= 0.4) out.push("Your average mood score is higher this week compared to the prior 7 days.");
+      else if (aPrev - a7 >= 0.4) out.push("Your average mood score dipped compared to the prior week — consider reviewing sleep or stress notes.");
+    }
+    return out;
+  }, [dailyMoodMap, entries, patient.sleep]);
+
+  const logMoodCheckin = async (moodValue) => {
+    const targetDate = selectedDate || todayISO();
+    const existingForDate = entries.find((e) => e.date === targetDate && e.mood);
+    const time = currentTimeHHMM();
+    setSaving(true);
+    try {
+      if (isConnected()) {
+        const res = await createWellbeingEntry({
+          date: targetDate,
+          time,
+          mood: moodValue,
+          stressLevel: Number(stressLevel) || null,
+          mindfulMinutes: Number(mindfulMinutes) || 0,
+          replaceDailyMood: Boolean(existingForDate),
+        });
+        const saved = res.entry;
+        await updatePatient(patient.id, (p) => {
+          const rest = (p.mentalWellbeing || []).filter((x) => x.id !== saved.id);
+          return { ...p, mentalWellbeing: [...rest, saved] };
+        });
+      } else {
+        await updatePatient(patient.id, (p) => {
+          if (existingForDate) {
+            return {
+              ...p,
+              mentalWellbeing: (p.mentalWellbeing || []).map((x) =>
+                x.id === existingForDate.id ? { ...x, mood: moodValue, time, stressLevel: Number(stressLevel) || null } : x
+              ),
+            };
+          }
+          return {
+            ...p,
+            mentalWellbeing: [
+              ...(p.mentalWellbeing || []),
+              {
+                id: uid(),
+                date: targetDate,
+                time,
+                mood: moodValue,
+                stressLevel: Number(stressLevel) || null,
+                mindfulMinutes: Number(mindfulMinutes) || 0,
+                journal: "",
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          };
+        });
+      }
+      setSelectedMood(moodValue);
+      toast(existingForDate ? `Updated ${targetDate} mood to ${moodValue}` : `Mood check-in saved (${moodValue})`);
+    } catch (err) {
+      toast(err.message || "Failed to save mood check-in", "error");
+    } finally {
+      setSaving(false);
+    }
   };
+
   const saveJournal = async () => {
-    if (!journal.trim()) return;
-    await updatePatient(patient.id, (p) => ({ ...p, mentalWellbeing: [...(p.mentalWellbeing || []), { id: uid(), date: todayISO(), mood: null, stressLevel: null, mindfulMinutes: 0, journal } ]}));
-    setJournal("");
-    toast("Journal entry saved");
+    const clean = journal.trim();
+    if (!clean) {
+      toast("Write a short reflection before saving", "warning");
+      return;
+    }
+    const time = currentTimeHHMM();
+    setSaving(true);
+    try {
+      let savedEntry;
+      if (isConnected()) {
+        const res = await createWellbeingEntry({
+          date: selectedDate || todayISO(),
+          time,
+          journal: clean,
+          stressLevel: Number(stressLevel) || null,
+          mindfulMinutes: Number(mindfulMinutes) || 0,
+        });
+        savedEntry = res.entry;
+      } else {
+        savedEntry = {
+          id: uid(),
+          date: selectedDate || todayISO(),
+          time,
+          mood: null,
+          stressLevel: Number(stressLevel) || null,
+          mindfulMinutes: Number(mindfulMinutes) || 0,
+          journal: clean,
+          createdAt: new Date().toISOString(),
+        };
+      }
+      await updatePatient(patient.id, (p) => ({
+        ...p,
+        mentalWellbeing: [...(p.mentalWellbeing || []), savedEntry],
+      }));
+      setJournal("");
+      toast("Journal reflection saved");
+    } catch (err) {
+      toast(err.message || "Could not save journal entry", "error");
+    } finally {
+      setSaving(false);
+    }
   };
+
+  const saveEdit = async (entryId) => {
+    if (!editDraft.journal.trim() && !editDraft.mood) {
+      toast("Entry must keep a mood or journal note", "warning");
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = {
+        mood: editDraft.mood || null,
+        journal: editDraft.journal.trim(),
+        stressLevel: editDraft.stressLevel ? Number(editDraft.stressLevel) : null,
+      };
+      if (isConnected()) {
+        await updateWellbeingEntry(entryId, payload);
+      }
+      await updatePatient(patient.id, (p) => ({
+        ...p,
+        mentalWellbeing: (p.mentalWellbeing || []).map((e) =>
+          e.id === entryId ? { ...e, ...payload, updatedAt: new Date().toISOString() } : e
+        ),
+      }));
+      setEditingId(null);
+      toast("Journal entry updated");
+    } catch (err) {
+      toast(err.message || "Failed to update entry", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeEntry = async (entryId) => {
+    setSaving(true);
+    try {
+      if (isConnected()) {
+        await deleteWellbeingEntry(entryId);
+      }
+      await updatePatient(patient.id, (p) => ({
+        ...p,
+        mentalWellbeing: (p.mentalWellbeing || []).filter((e) => e.id !== entryId),
+      }));
+      toast("Entry deleted", "warning");
+    } catch (err) {
+      toast(err.message || "Failed to delete entry", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const minDate = rangeFilter === "all" ? "" : addDays(todayISO(), -Number(rangeFilter));
+    return entries.filter((e) => {
+      if (minDate && e.date < minDate) return false;
+      if (moodFilter !== "all" && e.mood !== moodFilter) return false;
+      if (q && !(e.journal || "").toLowerCase().includes(q) && !(e.mood || "").toLowerCase().includes(q) && !(e.date || "").includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [entries, searchQuery, moodFilter, rangeFilter]);
+
+  const calendarCells = useMemo(() => {
+    const first = new Date(calMonth.y, calMonth.m, 1);
+    const startOffset = first.getDay();
+    const daysInMonth = new Date(calMonth.y, calMonth.m + 1, 0).getDate();
+    const cells = Array.from({ length: startOffset }, () => null);
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${calMonth.y}-${String(calMonth.m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      cells.push({ day: d, iso, entry: dailyMoodMap.get(iso) || null });
+    }
+    return cells;
+  }, [calMonth, dailyMoodMap]);
+
+  const monthLabel = new Date(calMonth.y, calMonth.m, 1).toLocaleDateString("en-US", { month: "long", year: "numeric" });
+  const existingForSelected = entries.find((e) => e.date === selectedDate && e.mood);
+
   return (
-    <div>
-      <p className="text-[12.5px] mb-4 p-3 rounded-[14px]" style={{ background: COLORS.mint, color: COLORS.inkSoft }}>
-        This section is for personal reflection only and is not a diagnostic or clinical tool. If you're struggling, please reach out to a mental health professional.
-      </p>
-      <Card className="p-5 mb-4">
-        <div className="text-[13px] font-semibold mb-3" style={{ color: COLORS.inkSoft }}>How are you feeling today?</div>
-        <div className="flex flex-wrap gap-2">
-          {["Very good", "Good", "Neutral", "Low", "Very low"].map((m) => (
-            <button key={m} onClick={() => logMood(m)} className="text-[13px] font-medium px-3.5 py-2 rounded-full border" style={{ borderColor: COLORS.hair, color: COLORS.ink }}>{m}</button>
-          ))}
+    <div className="space-y-4">
+      <div className="flex items-start justify-between flex-wrap gap-2 p-3.5 rounded-[14px]" style={{ background: COLORS.mint }}>
+        <p className="text-[12.5px] leading-snug flex-1 min-w-[200px]" style={{ color: COLORS.inkSoft }}>
+          This section is for personal reflection only and is not a diagnostic or clinical tool. If you're struggling, please reach out to a mental health professional.
+        </p>
+        <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold px-2.5 py-1 rounded-full flex-shrink-0" style={{ background: COLORS.card, color: COLORS.primaryDark }}>
+          <Lock size={11} /> Private · Never shared
+        </span>
+      </div>
+
+      {/* Mood Check-in with Daily Deduplication */}
+      <Card className="p-4 sm:p-5">
+        <div className="flex items-center justify-between flex-wrap gap-2 mb-3">
+          <div>
+            <div className="text-[14px] font-semibold" style={{ color: COLORS.ink }}>Daily mood check-in</div>
+            <div className="text-[12px]" style={{ color: COLORS.inkSoft }}>
+              {existingForSelected
+                ? `Recorded for ${selectedDate}: ${existingForSelected.mood}${existingForSelected.time ? ` at ${existingForSelected.time}` : ""}. Selecting another mood updates today's entry.`
+                : `One mood check-in per day (${selectedDate}) prevents duplicate logs.`}
+            </div>
+          </div>
+          <input
+            type="date"
+            value={selectedDate}
+            max={todayISO()}
+            onChange={(e) => setSelectedDate(e.target.value || todayISO())}
+            aria-label="Check-in date"
+            className="px-2.5 py-1.5 rounded-[10px] border text-[12.5px]"
+            style={{ borderColor: COLORS.hair }}
+          />
+        </div>
+
+        <div className="flex flex-wrap gap-2 mb-4">
+          {MOOD_LIST.map((m) => {
+            const active = (existingForSelected?.mood || selectedMood) === m;
+            const meta = MOOD_META[m];
+            return (
+              <button
+                key={m}
+                type="button"
+                disabled={saving}
+                onClick={() => logMoodCheckin(m)}
+                aria-pressed={active}
+                className="text-[13px] font-medium px-3.5 py-2 rounded-full border transition-all disabled:opacity-50"
+                style={{
+                  borderColor: active ? meta.fg : COLORS.hair,
+                  background: active ? meta.bg : "transparent",
+                  color: active ? meta.fg : COLORS.ink,
+                }}
+              >
+                {m}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 pt-3 border-t" style={{ borderColor: COLORS.hair }}>
+          <label className="block">
+            <span className="text-[12px] font-medium block mb-1" style={{ color: COLORS.inkSoft }}>Stress level (1–5)</span>
+            <select
+              value={stressLevel}
+              onChange={(e) => setStressLevel(Number(e.target.value))}
+              className="w-full px-3 py-2 rounded-[10px] border text-[13px]"
+              style={{ borderColor: COLORS.hair }}
+            >
+              {[1, 2, 3, 4, 5].map((n) => (
+                <option key={n} value={n}>{n} {n === 1 ? "— Calm" : n === 5 ? "— High" : ""}</option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-[12px] font-medium block mb-1" style={{ color: COLORS.inkSoft }}>Mindful minutes</span>
+            <input
+              type="number"
+              min="0"
+              max="240"
+              value={mindfulMinutes}
+              onChange={(e) => setMindfulMinutes(Number(e.target.value || 0))}
+              className="w-full px-3 py-2 rounded-[10px] border text-[13px]"
+              style={{ borderColor: COLORS.hair }}
+            />
+          </label>
         </div>
       </Card>
-      <Card className="p-5 mb-4">
-        <div className="text-[13px] font-semibold mb-3" style={{ color: COLORS.inkSoft }}>Journal</div>
-        <textarea value={journal} onChange={(e) => setJournal(e.target.value)} rows={3} placeholder="What's on your mind?"
+
+      {/* Mood Trends + Calendar + Distribution */}
+      <div className="grid lg:grid-cols-2 gap-4">
+        <Card className="p-4 sm:p-5">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-[14px] font-semibold flex items-center gap-1.5"><CalendarDays size={15} color={COLORS.primary} /> Mood Calendar</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="Previous month"
+                onClick={() => setCalMonth((c) => (c.m === 0 ? { y: c.y - 1, m: 11 } : { y: c.y, m: c.m - 1 }))}
+                className="p-1.5 rounded-[8px] border"
+                style={{ borderColor: COLORS.hair }}
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <span className="text-[12.5px] font-medium min-w-[110px] text-center">{monthLabel}</span>
+              <button
+                type="button"
+                aria-label="Next month"
+                onClick={() => setCalMonth((c) => (c.m === 11 ? { y: c.y + 1, m: 0 } : { y: c.y, m: c.m + 1 }))}
+                className="p-1.5 rounded-[8px] border"
+                style={{ borderColor: COLORS.hair }}
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-semibold mb-1.5" style={{ color: COLORS.inkFaint }}>
+            {["S", "M", "T", "W", "T", "F", "S"].map((d, i) => <div key={i}>{d}</div>)}
+          </div>
+          <div className="grid grid-cols-7 gap-1">
+            {calendarCells.map((cell, idx) => {
+              if (!cell) return <div key={idx} className="h-9" />;
+              const meta = cell.entry ? MOOD_META[cell.entry.mood] : null;
+              const isSelected = cell.iso === selectedDate;
+              return (
+                <button
+                  key={cell.iso}
+                  type="button"
+                  onClick={() => setSelectedDate(cell.iso)}
+                  title={cell.entry ? `${cell.iso}: ${cell.entry.mood}` : cell.iso}
+                  className="h-9 rounded-[10px] flex flex-col items-center justify-center text-[11.5px] font-medium border transition-colors"
+                  style={{
+                    background: meta ? meta.bg : COLORS.surface2,
+                    color: meta ? meta.fg : COLORS.inkSoft,
+                    borderColor: isSelected ? COLORS.primary : "transparent",
+                  }}
+                >
+                  <span>{cell.day}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Card>
+
+        <Card className="p-4 sm:p-5">
+          <div className="text-[14px] font-semibold mb-3">Mood Trends & Distribution (30d)</div>
+          {trendChartData.length >= 2 ? (
+            <div style={{ width: "100%", height: 150 }} className="mb-4">
+              <ResponsiveContainer>
+                <BarChart data={trendChartData} margin={{ top: 4, right: 4, left: -24, bottom: 0 }}>
+                  <CartesianGrid stroke={COLORS.hair} vertical={false} />
+                  <XAxis dataKey="date" tick={{ fontSize: 10, fill: COLORS.inkSoft }} axisLine={false} tickLine={false} />
+                  <YAxis domain={[0, 5]} ticks={[1, 2, 3, 4, 5]} tick={{ fontSize: 10, fill: COLORS.inkSoft }} axisLine={false} tickLine={false} />
+                  <Tooltip content={<CustomTooltip />} />
+                  <Bar dataKey="score" name="Mood score" fill={COLORS.primary} radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="text-[12.5px] py-6 text-center" style={{ color: COLORS.inkSoft }}>Log at least 2 days to visualize your trend chart.</div>
+          )}
+          <div className="space-y-1.5">
+            {MOOD_LIST.map((m) => {
+              const count = moodDistribution.counts[m] || 0;
+              const pct = moodDistribution.total ? Math.round((count / moodDistribution.total) * 100) : 0;
+              const meta = MOOD_META[m];
+              return (
+                <div key={m} className="flex items-center gap-2 text-[12px]">
+                  <span className="w-16 flex-shrink-0" style={{ color: COLORS.inkSoft }}>{m}</span>
+                  <div className="flex-1 h-2 rounded-full overflow-hidden" style={{ background: COLORS.surface2 }}>
+                    <div className="h-full rounded-full" style={{ width: `${pct}%`, background: meta.fg }} />
+                  </div>
+                  <span className="w-10 text-right tabular-nums font-medium" style={{ color: COLORS.inkSoft }}>{count}</span>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      </div>
+
+      {/* Factual Observations */}
+      {observations.length > 0 && (
+        <Card className="p-4 sm:p-5">
+          <div className="flex items-center gap-2 font-semibold text-[14px] mb-2">
+            <Sparkles size={15} color={COLORS.primary} /> Personal Reflection Observations
+          </div>
+          <ul className="space-y-1.5 text-[13px]" style={{ color: COLORS.inkSoft }}>
+            {observations.map((obs, idx) => <li key={idx}>• {obs}</li>)}
+          </ul>
+          <div className="text-[11px] mt-2" style={{ color: COLORS.inkFaint }}>Summary of your recorded entries only — not a mental health diagnosis.</div>
+        </Card>
+      )}
+
+      {/* Journal Editor */}
+      <Card className="p-4 sm:p-5">
+        <div className="text-[14px] font-semibold mb-2">Private Reflection Journal</div>
+        <p className="text-[12px] mb-3" style={{ color: COLORS.inkSoft }}>Entries save with automatic timestamps ({selectedDate}) to your private account.</p>
+        <textarea
+          value={journal}
+          onChange={(e) => setJournal(e.target.value)}
+          rows={3}
+          placeholder="What's on your mind? Sleep, energy, medication side effects, or thoughts for today…"
           className="w-full px-3 py-2.5 rounded-[14px] text-[14px] border outline-none focus:ring-2 focus:ring-offset-1"
-          style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }} />
-        <button onClick={saveJournal} className="text-[13.5px] font-medium px-4 py-2.5 rounded-[10px] text-white mt-3" style={{ background: COLORS.primary }}>Save entry</button>
+          style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }}
+        />
+        <div className="mt-3 flex items-center justify-between flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={saving}
+            onClick={saveJournal}
+            className="text-[13.5px] font-medium px-4 py-2.5 rounded-[10px] text-white disabled:opacity-50"
+            style={{ background: COLORS.primary }}
+          >
+            {saving ? "Saving…" : "Save journal entry"}
+          </button>
+          <span className="text-[11.5px]" style={{ color: COLORS.inkFaint }}>{journal.length}/4000 chars</span>
+        </div>
       </Card>
-      <Card className="p-5">
-        <div className="text-[13px] font-semibold mb-3" style={{ color: COLORS.inkSoft }}>Recent entries</div>
-        {recent.length === 0 ? <EmptyState icon={Smile} title="No entries yet" body="Log your mood or write a journal entry to see it here." /> : (
-          <div className="space-y-2">
-            {recent.map((r) => (
-              <div key={r.id} className="text-[13.5px] py-1.5 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
-                <span style={{ color: COLORS.inkSoft }}>{r.date}</span> — {r.mood || r.journal || "Mindful session"}
-              </div>
-            ))}
+
+      {/* Search, Filter & History */}
+      <Card className="p-4 sm:p-5">
+        <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
+          <div className="text-[14px] font-semibold">History & Journal Entries ({filteredEntries.length})</div>
+          <div className="flex flex-wrap gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-48">
+              <SearchIcon size={14} className="absolute left-3 top-1/2 -translate-y-1/2" color={COLORS.inkFaint} />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search entries…"
+                aria-label="Search wellbeing entries"
+                className="w-full pl-8 pr-3 py-1.5 rounded-[10px] border text-[12.5px]"
+                style={{ borderColor: COLORS.hair }}
+              />
+            </div>
+            <select value={moodFilter} onChange={(e) => setMoodFilter(e.target.value)} aria-label="Filter by mood" className="px-2.5 py-1.5 rounded-[10px] border text-[12.5px]" style={{ borderColor: COLORS.hair }}>
+              <option value="all">All moods</option>
+              {MOOD_LIST.map((m) => <option key={m} value={m}>{m}</option>)}
+            </select>
+            <select value={rangeFilter} onChange={(e) => setRangeFilter(e.target.value)} aria-label="Filter by timeframe" className="px-2.5 py-1.5 rounded-[10px] border text-[12.5px]" style={{ borderColor: COLORS.hair }}>
+              <option value="7">Last 7D</option>
+              <option value="30">Last 30D</option>
+              <option value="all">All time</option>
+            </select>
+          </div>
+        </div>
+
+        {filteredEntries.length === 0 ? (
+          <EmptyState icon={Smile} title="No matching entries" body="Log a mood check-in or write a private journal reflection above." />
+        ) : (
+          <div className="space-y-3">
+            {filteredEntries.map((r) => {
+              const meta = r.mood ? MOOD_META[r.mood] : null;
+              const isEditing = editingId === r.id;
+              return (
+                <div key={r.id} className="p-3.5 rounded-[14px] border" style={{ borderColor: COLORS.hair, background: COLORS.surface2 }}>
+                  {isEditing ? (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          value={editDraft.mood || ""}
+                          onChange={(e) => setEditDraft((d) => ({ ...d, mood: e.target.value }))}
+                          className="px-2.5 py-1.5 rounded-[10px] border text-[12.5px]"
+                          style={{ borderColor: COLORS.hair, background: COLORS.card }}
+                        >
+                          <option value="">No mood label</option>
+                          {MOOD_LIST.map((m) => <option key={m} value={m}>{m}</option>)}
+                        </select>
+                      </div>
+                      <textarea
+                        value={editDraft.journal}
+                        onChange={(e) => setEditDraft((d) => ({ ...d, journal: e.target.value }))}
+                        rows={2}
+                        className="w-full px-3 py-2 rounded-[10px] border text-[13px]"
+                        style={{ borderColor: COLORS.hair, background: COLORS.card }}
+                      />
+                      <div className="flex gap-2">
+                        <button type="button" onClick={() => saveEdit(r.id)} className="text-[12px] font-medium px-3 py-1.5 rounded-[8px] text-white" style={{ background: COLORS.primary }}>Save changes</button>
+                        <button type="button" onClick={() => setEditingId(null)} className="text-[12px] font-medium px-3 py-1.5 rounded-[8px] border" style={{ borderColor: COLORS.hair }}>Cancel</button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center flex-wrap gap-2 text-[12px]" style={{ color: COLORS.inkSoft }}>
+                          <span className="font-semibold">{r.date}</span>
+                          {r.time && <span>· {r.time}</span>}
+                          {meta && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold" style={{ background: meta.bg, color: meta.fg }}>
+                              {r.mood}
+                            </span>
+                          )}
+                          {r.stressLevel != null && <span>· Stress {r.stressLevel}/5</span>}
+                          {r.mindfulMinutes > 0 && <span>· {r.mindfulMinutes}m mindful</span>}
+                        </div>
+                        {r.journal ? (
+                          <div className="text-[13.5px] mt-1.5 whitespace-pre-wrap break-words" style={{ color: COLORS.ink }}>{r.journal}</div>
+                        ) : !meta ? (
+                          <div className="text-[13px] mt-1" style={{ color: COLORS.inkSoft }}>Mindful reflection logged</div>
+                        ) : null}
+                      </div>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        <button
+                          type="button"
+                          aria-label="Edit journal entry"
+                          onClick={() => {
+                            setEditingId(r.id);
+                            setEditDraft({ mood: r.mood || "", journal: r.journal || "", stressLevel: r.stressLevel ?? "" });
+                          }}
+                          className="p-1.5 rounded-[8px] hover:bg-black/5"
+                          style={{ color: COLORS.inkSoft }}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        <ConfirmButton onConfirm={() => removeEntry(r.id)} icon={Trash2} label="Delete entry" confirmLabel="Delete" />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </Card>

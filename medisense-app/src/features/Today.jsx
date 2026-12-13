@@ -84,7 +84,7 @@ function HealthSnapshotCard({ patient, favoriteMetrics, goTo }) {
       {favoriteMetrics.length === 0 ? (
         <EmptyState icon={HeartPulse} title="No metrics selected" body="Choose favorite metrics in Customize Today to see them here." />
       ) : (
-        <div className="grid grid-cols-1 min-[360px]:grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+        <div className="grid grid-cols-1 min-[440px]:grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
           {favoriteMetrics.map((key) => {
             const def = VITAL_METRICS[key];
             if (!def) return null;

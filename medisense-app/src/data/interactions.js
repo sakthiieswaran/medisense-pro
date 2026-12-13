@@ -216,6 +216,61 @@ export function checkInteraction(a, b) {
  * Checks a list of medication names against recorded allergies (both structured
  * records.allergies and free-text patient.allergies).
  */
+export const INTERACTION_REFERENCE_META = {
+  sourceName: "Curated FDA Drug Labeling Subset (Educational Reference)",
+  curatedRuleCount: Object.keys(INTERACTION_DB).length,
+  lastReviewed: "2026-11-15",
+  scopeNote:
+    "Covers common primary-care and cardiometabolic drug pairs and class-level allergy cross-checks. Not an exhaustive drug database — always confirm with a pharmacist or prescriber.",
+};
+
+export function areSameSubstance(a, b) {
+  const na = normalizeDrugName(a);
+  const nb = normalizeDrugName(b);
+  return Boolean(na && nb && na === nb);
+}
+
+export function analyzeRegimenLocal(selectedDrugs = [], structuredAllergies = [], legacyAllergyText = "") {
+  const unique = [];
+  const seen = new Set();
+  for (const raw of selectedDrugs) {
+    const clean = String(raw || "").trim();
+    const norm = normalizeDrugName(clean);
+    if (!clean || !norm || seen.has(norm)) continue;
+    seen.add(norm);
+    unique.push({ raw: clean, normalized: norm });
+  }
+
+  const pairResults = [];
+  for (let i = 0; i < unique.length; i++) {
+    for (let j = i + 1; j < unique.length; j++) {
+      const hit = checkInteraction(unique[i].raw, unique[j].raw);
+      pairResults.push({
+        drugA: unique[i].raw,
+        drugB: unique[j].raw,
+        normalizedA: unique[i].normalized,
+        normalizedB: unique[j].normalized,
+        match: hit,
+        verificationStatus: hit ? "verified_curated" : "not_listed",
+        sourceUpdatedAt: hit ? INTERACTION_REFERENCE_META.lastReviewed : null,
+      });
+    }
+  }
+
+  const allergyAlerts = checkAllergyAlerts(
+    unique.map((u) => u.raw),
+    structuredAllergies,
+    legacyAllergyText
+  );
+
+  return {
+    substances: unique,
+    pairResults,
+    allergyAlerts,
+    curatedMeta: INTERACTION_REFERENCE_META,
+  };
+}
+
 export function checkAllergyAlerts(medNames = [], structuredAllergies = [], legacyAllergyText = "") {
   const alerts = [];
   const recorded = [

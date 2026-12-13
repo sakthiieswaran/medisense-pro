@@ -63,10 +63,18 @@ window.storage = {
     localStorage.setItem(scopedKey(key), value);
     if (isConnected()) {
       remoteSet(key, value)
-        .then(() => {
+        .then((res) => {
           window.storage.lastSyncError = null;
           if (typeof window !== "undefined") {
-            window.dispatchEvent(new CustomEvent("medisense:sync-status", { detail: { ok: true, key } }));
+            window.dispatchEvent(
+              new CustomEvent("medisense:sync-status", {
+                detail: {
+                  ok: true,
+                  key,
+                  updatedAt: res?.updatedAt || new Date().toISOString(),
+                },
+              })
+            );
           }
         })
         .catch((err) => {
@@ -74,7 +82,13 @@ window.storage = {
           if (typeof window !== "undefined") {
             window.dispatchEvent(
               new CustomEvent("medisense:sync-status", {
-                detail: { ok: false, key, error: err.message },
+                detail: {
+                  ok: false,
+                  conflict: err.code === "SYNC_CONFLICT",
+                  key,
+                  error: err.message,
+                  serverUpdatedAt: err.serverUpdatedAt || null,
+                },
               })
             );
           }

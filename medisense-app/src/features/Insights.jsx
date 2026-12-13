@@ -1,12 +1,12 @@
-import React, { useState } from "react";
-import { Sparkles, MessageCircle, Download, TrendingUp, Bell, Printer, Trash2 } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Sparkles, MessageCircle, Download, TrendingUp, Bell, Printer, Trash2, RotateCcw, AlertTriangle, ShieldCheck } from "lucide-react";
 import {
   COLORS, Card, Heading, EmptyState, StatTile, SegmentedControl, SeverityDot, ConfirmButton,
   fmtDate, toast, todayISO, addDays, to12h, round1,
 } from "../shared.jsx";
 import { todaysSchedule, computeAdherence } from "../data/seed.js";
 import { generateInsights, healthTrendSummaries } from "../data/healthRecords.js";
-import { askAI, summarizeReport, isConnected } from "../apiStorage.js";
+import { askAI, summarizeReport, isConnected, checkServerHealth, getPrivacySummary } from "../apiStorage.js";
 
 /* =========================================================================
    Insights module — AI chat + auto-generated, non-diagnostic observations
@@ -28,8 +28,12 @@ function buildAIContext(patient, doctor) {
   const avgSleep = recentSleep.length ? round1(recentSleep.reduce((a, s) => a + s.durationMin, 0) / recentSleep.length / 60) : null;
   const recentAct = (patient.activity || []).slice(-7);
   const avgSteps = recentAct.length ? Math.round(recentAct.reduce((a, d) => a + d.steps, 0) / recentAct.length) : null;
+  const todayHydration = (patient.hydration || []).find((h) => h.date === todayISO()) || (patient.hydration || [])[(patient.hydration || []).length - 1];
+  const latestHr = (patient.healthRecords || []).filter((r) => r.heartRate != null).slice(-1)[0];
+  const latestBp = (patient.healthRecords || []).filter((r) => r.systolic != null).slice(-1)[0];
 
-  return `Patient: ${patient.name}, age ${patient.age || "n/a"}.
+  // Omit private contact PII and private mental wellbeing journal entries
+  return `Patient first name: ${String(patient.name || "Patient").split(" ")[0]}, age ${patient.age || "n/a"}.
 Conditions: ${conditions}.
 Allergies: ${allergies}.
 Primary doctor: ${doctor?.name || "Unassigned"}${doctor?.specialty ? ` (${doctor.specialty})` : ""}. Next visit: ${patient.nextVisit ? `${patient.nextVisit.date} ${patient.nextVisit.time}` : "not scheduled"}.
@@ -37,90 +41,256 @@ Today's schedule: ${schedule.map((s) => `${s.name} ${s.dosage} at ${to12h(s.time
 7-day adherence: ${d7}%.
 Recent missed doses (last 14 days): ${recentMissed.join("; ") || "none"}.
 Active medications: ${patient.medications.filter((m) => m.active).map((m) => `${m.name} ${m.dosage}${m.unit}, ${m.frequency}`).join("; ") || "none"}.
+Latest vitals: HR ${latestHr ? `${latestHr.heartRate} BPM (${latestHr.date})` : "unavailable"}; BP ${latestBp ? `${latestBp.systolic}/${latestBp.diastolic} mmHg (${latestBp.date})` : "unavailable"}.
+Hydration: ${todayHydration ? `${todayHydration.ml} ml / ${todayHydration.targetMl || 2000} ml (${todayHydration.date})` : "unavailable"}.
 Recent lab results: ${labs}.
 Hospitalizations: ${hospitalizations}.
 7-day avg sleep: ${avgSleep != null ? `${avgSleep}h/night` : "n/a"}; avg daily steps: ${avgSteps != null ? avgSteps.toLocaleString() : "n/a"}.
 Recent health trends (30 days): ${trends || "not enough data"}.`;
 }
 
+function nowTimeLabel() {
+  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function AIChat({ data, patient, updatePatient }) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [streamingReply, setStreamingReply] = useState("");
+  const [lastError, setLastError] = useState(null);
+  const [failedPrompt, setFailedPrompt] = useState("");
+  const [aiStatus, setAiStatus] = useState({ checked: false, aiConfigured: null, consentGranted: true });
   const messages = patient.aiMessages || [];
   const suggestions = [
     "What medicines do I need to take today?",
-    "How is my adherence trending?",
-    "Summarize my recent health trends and labs",
-    "When is my next doctor visit?",
+    "How has my blood pressure changed over the last 7 days?",
+    "Am I maintaining my hydration goal?",
+    "Summarize my recent health trends",
+    "When is my next doctor appointment?",
+    "Which medications have I missed recently?",
   ];
   const primaryDoctor = data.doctor || data.doctors?.[0];
 
-  const send = async (text) => {
-    if (!text.trim() || sending) return;
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const health = await checkServerHealth();
+      let consentGranted = true;
+      if (isConnected()) {
+        try {
+          const priv = await getPrivacySummary();
+          const latestAiConsent = (priv?.consents || []).find((c) => c.consent_type === "ai_insights");
+          if (latestAiConsent && latestAiConsent.granted === 0) consentGranted = false;
+        } catch {}
+      }
+      if (active) {
+        setAiStatus({
+          checked: true,
+          aiConfigured: health ? Boolean(health.aiConfigured) : null,
+          consentGranted,
+        });
+      }
+    })();
+    return () => { active = false; };
+  }, []);
+
+  const send = async (text, { isRetry = false } = {}) => {
+    const cleanText = String(text || "").trim();
+    if (!cleanText || sending) return;
     setSending(true);
     setStreamingReply("");
-    const newMessages = [...messages, { role: "user", content: text.trim() }];
-    await updatePatient(patient.id, (p) => ({ ...p, aiMessages: newMessages }));
-    setInput("");
+    setLastError(null);
+    setFailedPrompt("");
+
+    const userMsg = { role: "user", content: cleanText, timestamp: nowTimeLabel() };
+    const nextMessages = isRetry ? messages : [...messages, userMsg];
+    if (!isRetry) {
+      await updatePatient(patient.id, (p) => ({ ...p, aiMessages: nextMessages }));
+      setInput("");
+    }
+
     try {
       const reply = await askAI({
-        messages: newMessages.map((m) => ({ role: m.role, content: m.content })),
+        messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
         patientContext: buildAIContext(patient, primaryDoctor),
         stream: true,
         onChunk: (partial) => setStreamingReply(partial),
       });
       const finalText = reply || "I couldn't generate a response just now. Please try again.";
       setStreamingReply("");
-      await updatePatient(patient.id, (p) => ({ ...p, aiMessages: [...newMessages, { role: "assistant", content: finalText }] }));
+      await updatePatient(patient.id, (p) => ({
+        ...p,
+        aiMessages: [...nextMessages, { role: "assistant", content: finalText, timestamp: nowTimeLabel() }],
+      }));
     } catch (e) {
       setStreamingReply("");
-      const message = e.code === "NOT_SIGNED_IN"
-        ? "Sign in with a MediSense server account (not Offline Demo) to chat with Gemini AI Insights."
-        : e.code === "AI_NOT_CONFIGURED"
-          ? "MediSense AI is ready once GEMINI_API_KEY is configured in server/.env and the backend server is restarted."
-          : e.message || "I ran into a problem reaching the assistant service. Make sure the MediSense server is running, then try again.";
-      await updatePatient(patient.id, (p) => ({ ...p, aiMessages: [...newMessages, { role: "assistant", content: message }] }));
+      setFailedPrompt(cleanText);
+      const errMsg =
+        e.code === "NOT_SIGNED_IN"
+          ? "Please sign in with a MediSense account to ask the AI Health Assistant."
+          : e.code === "CONSENT_REVOKED"
+            ? "AI Insights consent is paused in your Privacy Center. Re-enable 'AI Insights Context' to chat with MediSense AI."
+            : e.code === "AI_NOT_CONFIGURED"
+              ? "Gemini AI requires GEMINI_API_KEY configured in server environment variables (server/.env or Vercel Project Settings)."
+              : e.code === "AI_TIMEOUT"
+                ? "The AI service took too long to respond. Click Retry below to try again."
+                : e.message || "Unable to reach the MediSense AI service right now. Check server status and retry.";
+      setLastError({ code: e.code || "AI_ERROR", message: errMsg });
+      toast(errMsg, e.code === "AI_NOT_CONFIGURED" ? "warning" : "error", { groupKey: "ai-chat-error" });
+    } finally {
+      setSending(false);
     }
-    setSending(false);
   };
 
   const clearChat = async () => {
+    setLastError(null);
+    setFailedPrompt("");
     await updatePatient(patient.id, (p) => ({ ...p, aiMessages: [] }));
-    toast("Chat history cleared");
+    toast("Conversation cleared", "info");
   };
 
+  const statusPill = !aiStatus.consentGranted
+    ? { label: "AI Consent Paused", bg: COLORS.warningSoft, fg: COLORS.amber }
+    : !isConnected() && aiStatus.aiConfigured === null
+      ? { label: "Serverless / Local Session", bg: COLORS.surface2, fg: COLORS.inkSoft }
+      : aiStatus.aiConfigured === false
+        ? { label: "GEMINI_API_KEY Missing on Server", bg: COLORS.warningSoft, fg: COLORS.amber }
+        : { label: "Gemini 3.8 Flash · Context Grounded", bg: COLORS.mint, fg: COLORS.primaryDark };
+
   return (
-    <Card className="p-5">
-      <div className="flex items-center justify-between mb-3 gap-2">
-        <span className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>
-          {isConnected() ? "Powered by MediSense Gemini AI · Non-diagnostic health observations" : "Connect with a backend account to unlock live Gemini AI responses"}
-        </span>
+    <Card className="p-4 sm:p-5">
+      <div className="flex items-center justify-between flex-wrap mb-3 gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold px-2.5 py-1 rounded-full" style={{ background: statusPill.bg, color: statusPill.fg }}>
+            <Sparkles size={12} /> {statusPill.label}
+          </span>
+          <span className="text-[12px]" style={{ color: COLORS.inkSoft }}>
+            Educational observations only — not medical advice
+          </span>
+        </div>
         {messages.length > 0 && (
-          <ConfirmButton onConfirm={clearChat} icon={Trash2} label="Clear chat" confirmLabel="Clear" />
+          <ConfirmButton onConfirm={clearChat} icon={Trash2} label="Clear conversation" confirmLabel="Clear" variant="text" />
         )}
       </div>
-      <div className="min-h-[280px] max-h-[420px] overflow-y-auto space-y-3 mb-4">
-        {messages.length === 0 && <EmptyState icon={MessageCircle} title="Ask MediSense AI" body="Try one of the suggestions below, or ask your own question." />}
+
+      {!aiStatus.consentGranted && (
+        <div className="mb-3 p-3 rounded-[14px] text-[12.5px] flex items-start gap-2" style={{ background: COLORS.warningSoft, color: COLORS.amber }}>
+          <ShieldCheck size={15} className="flex-shrink-0 mt-0.5" />
+          <span>AI Insights data processing consent is currently revoked. Re-enable <strong>AI Insights Context</strong> under <strong>Privacy & Data</strong> to resume assistant queries.</span>
+        </div>
+      )}
+
+      {aiStatus.aiConfigured === false && (
+        <div className="mb-3 p-3 rounded-[14px] text-[12.5px] flex items-start gap-2" style={{ background: COLORS.warningSoft, color: COLORS.amber }}>
+          <AlertTriangle size={15} className="flex-shrink-0 mt-0.5" />
+          <span>Backend AI is waiting for <code>GEMINI_API_KEY</code> in server environment configuration (never set keys in <code>VITE_*</code> variables).</span>
+        </div>
+      )}
+
+      <div className="min-h-[260px] max-h-[420px] overflow-y-auto space-y-3 mb-4 pr-1">
+        {messages.length === 0 && (
+          <EmptyState
+            icon={MessageCircle}
+            title="Ask MediSense AI"
+            body="Ask about your medication schedule, blood pressure, hydration goal, labs, or upcoming appointments."
+          />
+        )}
         {messages.map((m, i) => (
-          <div key={i} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
-            <div className="max-w-[82%] px-3.5 py-2.5 rounded-[20px] text-[14px] leading-relaxed whitespace-pre-wrap" style={m.role === "user" ? { background: COLORS.primary, color: "white" } : { background: COLORS.mint, color: COLORS.ink }}>{m.content}</div>
+          <div key={i} className={`flex flex-col ${m.role === "user" ? "items-end" : "items-start"}`}>
+            <div
+              className="max-w-[90%] sm:max-w-[82%] px-3.5 py-2.5 rounded-[18px] text-[13.5px] sm:text-[14px] leading-relaxed whitespace-pre-wrap break-words"
+              style={
+                m.role === "user"
+                  ? { background: COLORS.primary, color: "white" }
+                  : { background: COLORS.mint, color: COLORS.ink }
+              }
+            >
+              {m.content}
+            </div>
+            <div className="text-[10.5px] mt-1 px-1" style={{ color: COLORS.inkFaint }}>
+              {m.role === "user" ? "You" : "MediSense AI · Informational"}
+              {m.timestamp ? ` · ${m.timestamp}` : ""}
+            </div>
           </div>
         ))}
         {streamingReply && (
-          <div className="flex justify-start">
-            <div className="max-w-[82%] px-3.5 py-2.5 rounded-[20px] text-[14px] leading-relaxed whitespace-pre-wrap" style={{ background: COLORS.mint, color: COLORS.ink }}>{streamingReply}</div>
+          <div className="flex flex-col items-start">
+            <div className="max-w-[90%] sm:max-w-[82%] px-3.5 py-2.5 rounded-[18px] text-[13.5px] sm:text-[14px] leading-relaxed whitespace-pre-wrap" style={{ background: COLORS.mint, color: COLORS.ink }}>
+              {streamingReply}
+            </div>
+            <div className="text-[10.5px] mt-1 px-1" style={{ color: COLORS.inkFaint }}>Streaming response…</div>
           </div>
         )}
-        {sending && !streamingReply && <div className="text-[13px]" style={{ color: COLORS.inkSoft }}>MediSense AI is thinking…</div>}
+        {sending && !streamingReply && (
+          <div className="inline-flex items-center gap-2 px-3 py-2 rounded-[14px] text-[12.5px]" style={{ background: COLORS.surface2, color: COLORS.inkSoft }}>
+            <span className="w-2 h-2 rounded-full animate-pulse" style={{ background: COLORS.primary }} />
+            Reviewing your MediSense records…
+          </div>
+        )}
       </div>
-      <div className="flex flex-wrap gap-2 mb-3">
-        {suggestions.map((s) => <button key={s} onClick={() => send(s)} className="text-[12.5px] px-3 py-1.5 rounded-full border hover:bg-black/5" style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}>{s}</button>)}
+
+      {lastError && (
+        <div className="mb-3 p-3 rounded-[14px] flex items-center justify-between gap-3 flex-wrap text-[12.5px]" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}>
+          <div className="flex items-start gap-2 min-w-0 flex-1">
+            <AlertTriangle size={15} className="flex-shrink-0 mt-0.5" />
+            <span>{lastError.message}</span>
+          </div>
+          {failedPrompt && (
+            <button
+              type="button"
+              onClick={() => send(failedPrompt, { isRetry: true })}
+              disabled={sending}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-[10px] font-semibold text-white flex-shrink-0"
+              style={{ background: COLORS.coral }}
+            >
+              <RotateCcw size={12} /> Retry
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap gap-1.5 sm:gap-2 mb-3">
+        {suggestions.map((s) => (
+          <button
+            key={s}
+            type="button"
+            disabled={sending}
+            onClick={() => send(s)}
+            className="text-[12px] px-3 py-1.5 rounded-full border text-left hover:bg-black/5 transition-colors disabled:opacity-50"
+            style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}
+          >
+            {s}
+          </button>
+        ))}
       </div>
-      <div className="flex items-center gap-2">
-        <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && send(input)} placeholder="Ask about your medications, vitals, sleep, or labs…" className="flex-1 px-3.5 py-2.5 rounded-[14px] border text-[14px] outline-none bg-transparent" style={{ borderColor: COLORS.hair }} />
-        <button onClick={() => send(input)} disabled={sending} className="text-[13.5px] font-medium px-4 py-2.5 rounded-full text-white disabled:opacity-40" style={{ background: COLORS.primary }}>Send</button>
-      </div>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          send(input);
+        }}
+        className="flex items-center gap-2"
+      >
+        <input
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Ask about your medications, vitals, hydration, or labs…"
+          aria-label="Ask MediSense AI"
+          className="flex-1 min-w-0 px-3.5 py-2.5 rounded-[14px] border text-[14px] outline-none bg-transparent focus:ring-2"
+          style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }}
+        />
+        <button
+          type="submit"
+          disabled={sending || !input.trim()}
+          className="text-[13.5px] font-medium px-4 py-2.5 rounded-[12px] text-white disabled:opacity-40 flex-shrink-0"
+          style={{ background: COLORS.primary }}
+        >
+          {sending ? "Sending…" : "Send"}
+        </button>
+      </form>
+      <p className="text-[11.5px] mt-3 leading-snug" style={{ color: COLORS.inkFaint }}>
+        Important: MediSense AI is for health education and record summaries only — never a diagnosis. If you experience chest pain, trouble breathing, or acute severe symptoms, seek immediate emergency medical care.
+      </p>
     </Card>
   );
 }

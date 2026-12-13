@@ -2,11 +2,12 @@ import React, { useEffect, useState } from "react";
 import {
   Wifi, WifiOff, ShieldCheck, Download, Smartphone, Watch, Activity as ActivityIcon,
   Droplets, Gauge, ArrowRight, Bell, History, AlertTriangle, User, ChevronRight,
-  Lock, Eye, Database, Settings2,
+  Lock, Eye, EyeOff, Database, Settings2, RefreshCw, CheckCircle2,
 } from "lucide-react";
 import {
   register as apiRegister, login as apiLogin, logout as apiLogout, isConnected as isAccountConnected,
   getCachedUser, remoteGet, remoteSet, exportAllData, getPrivacySummary, updateConsent, deleteAccount,
+  getSyncState, setSyncState, clearSyncState, subscribeSyncStatus, API_BASE,
 } from "../apiStorage.js";
 import {
   getNotificationPermission, enableNotificationsAndPush, disablePushNotifications, triggerTestNotification,
@@ -20,19 +21,53 @@ import {
    Profile · Settings · Privacy  —  MediSense Redesign
    ========================================================================= */
 
-async function syncAccountData(setData, currentData) {
+async function syncAccountData(setData, currentData, { direction = "auto", forceOverwrite = false } = {}) {
+  setSyncState({ status: "syncing", error: null });
   try {
-    const remote = await remoteGet(STORAGE_KEY);
-    const parsed = JSON.parse(remote.value);
-    await setData(parsed);
-    toast("Synced your data from your account");
-  } catch {
-    try {
-      await remoteSet(STORAGE_KEY, JSON.stringify(currentData));
-      toast("Your data is now backed up to your account");
-    } catch {
-      toast("Signed in, but couldn't reach the server to sync yet", "warning");
+    if (direction === "push") {
+      await remoteSet(STORAGE_KEY, JSON.stringify(currentData), { forceOverwrite });
+      toast("Your data is now synced to your account", "success", { groupKey: "account-sync" });
+      return { ok: true, action: "pushed" };
     }
+
+    let remote = null;
+    let notFound = false;
+    try {
+      remote = await remoteGet(STORAGE_KEY);
+    } catch (err) {
+      if (err?.status === 404 || /not found/i.test(err?.message || "")) {
+        notFound = true;
+      } else {
+        throw err;
+      }
+    }
+
+    if (!notFound && remote?.value) {
+      const parsed = JSON.parse(remote.value);
+      await setData(parsed);
+      setSyncState({
+        status: "synced",
+        lastSyncedAt: new Date().toISOString(),
+        serverUpdatedAt: remote.updatedAt || new Date().toISOString(),
+        conflict: null,
+        error: null,
+      });
+      toast("Synced latest data from your account", "success", { groupKey: "account-sync" });
+      return { ok: true, action: "pulled" };
+    }
+
+    // No remote snapshot yet — upload initial local data safely
+    await remoteSet(STORAGE_KEY, JSON.stringify(currentData), { baseUpdatedAt: null });
+    toast("Your data is now backed up to your account", "success", { groupKey: "account-sync" });
+    return { ok: true, action: "initialized" };
+  } catch (err) {
+    if (err?.code === "SYNC_CONFLICT" || err?.status === 409) {
+      toast("Newer data found on your account — choose how to resolve sync", "warning", { groupKey: "account-sync" });
+      return { ok: false, conflict: true, error: err.message };
+    }
+    setSyncState({ status: "error", error: err?.message || "Sync unavailable right now" });
+    toast("Signed in, but couldn't reach the server to sync yet", "warning", { groupKey: "account-sync" });
+    return { ok: false, error: err?.message || "Sync failed" };
   }
 }
 
@@ -117,16 +152,23 @@ function AvatarCircle({ name, size = 80 }) {
 export function AccountSyncCard({ data, setData }) {
   const [connected, setConnected] = useState(isAccountConnected());
   const [user, setUser] = useState(getCachedUser());
+  const [syncState, setSyncLocal] = useState(() => getSyncState());
   const [mode, setMode] = useState("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPw, setShowPw] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  useEffect(() => subscribeSyncStatus(setSyncLocal), []);
+
   const submit = async () => {
     setError("");
-    if (!email || !password || (mode === "register" && !name)) { setError("Please fill in every field."); return; }
+    if (!email || !password || (mode === "register" && !name)) {
+      setError("Please fill in every field.");
+      return;
+    }
     setBusy(true);
     try {
       const account = mode === "register"
@@ -134,41 +176,179 @@ export function AccountSyncCard({ data, setData }) {
         : await apiLogin(email, password);
       setUser(account);
       setConnected(true);
-      setEmail(""); setPassword(""); setName("");
-      await syncAccountData(setData, data);
+      setEmail("");
+      setPassword("");
+      setName("");
+      await syncAccountData(setData, data, { direction: "auto" });
     } catch (e) {
-      setError(e.message?.includes("fetch") || e.message?.includes("Failed") ? "Can't reach the MediSense server — is it running?" : e.message || "Something went wrong.");
+      setError(e.message?.includes("fetch") || e.message?.includes("Failed") ? "Can't reach the MediSense server right now." : e.message || "Something went wrong.");
+    } finally {
+      setBusy(false);
     }
-    setBusy(false);
+  };
+
+  const handleManualSync = async (direction = "auto", forceOverwrite = false) => {
+    setBusy(true);
+    setError("");
+    try {
+      await syncAccountData(setData, data, { direction, forceOverwrite });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolveUseServer = async () => {
+    setBusy(true);
+    try {
+      if (syncState.conflict?.serverValue) {
+        const parsed = typeof syncState.conflict.serverValue === "string"
+          ? JSON.parse(syncState.conflict.serverValue)
+          : syncState.conflict.serverValue;
+        await setData(parsed);
+        setSyncState({
+          status: "synced",
+          lastSyncedAt: new Date().toISOString(),
+          serverUpdatedAt: syncState.conflict.serverUpdatedAt || new Date().toISOString(),
+          conflict: null,
+          error: null,
+        });
+        toast("Restored newer server copy on this device", "success", { groupKey: "account-sync" });
+      } else {
+        await syncAccountData(setData, data, { direction: "auto" });
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const disconnect = async () => {
     await apiLogout();
+    clearSyncState();
     setConnected(false);
     setUser(null);
-    toast("Disconnected from your account", "warning");
+    toast("Disconnected from account sync", "warning", { groupKey: "account-sync" });
   };
+
+  const formatSyncTime = (iso) => {
+    if (!iso) return null;
+    try {
+      return new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return iso.slice(0, 16).replace("T", " ");
+    }
+  };
+
+  const statusMeta = !connected
+    ? { bg: COLORS.warningSoft, fg: COLORS.amber, label: "Local only", Icon: WifiOff }
+    : syncState.status === "syncing"
+      ? { bg: COLORS.infoSoft, fg: COLORS.info, label: "Syncing…", Icon: RefreshCw }
+      : syncState.status === "conflict"
+        ? { bg: COLORS.warningSoft, fg: COLORS.amber, label: "Sync conflict", Icon: AlertTriangle }
+        : syncState.status === "error"
+          ? { bg: COLORS.dangerSoft, fg: COLORS.coral, label: "Sync attention needed", Icon: AlertTriangle }
+          : syncState.lastSyncedAt || syncState.serverUpdatedAt
+            ? { bg: COLORS.successSoft, fg: COLORS.success, label: "Synced", Icon: CheckCircle2 }
+            : { bg: COLORS.infoSoft, fg: COLORS.info, label: "Connected (pending sync)", Icon: Wifi };
+
+  const lastSyncedLabel = formatSyncTime(syncState.lastSyncedAt || syncState.serverUpdatedAt);
 
   return (
     <SectionCard icon={Wifi} title="Account Sync" action={connected ? "Disconnect" : undefined} onAction={connected ? disconnect : undefined}>
-      <div className="flex items-center gap-2 mb-2">
-        <span className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full"
-          style={{ background: connected ? COLORS.successSoft : COLORS.warningSoft, color: connected ? COLORS.success : COLORS.amber }}>
-          {connected ? <Wifi size={12} /> : <WifiOff size={12} />} {connected ? "Connected" : "Local only"}
+      <div className="flex flex-wrap items-center gap-2 mb-2.5">
+        <span
+          className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full"
+          style={{ background: statusMeta.bg, color: statusMeta.fg }}
+        >
+          <statusMeta.Icon size={12} className={syncState.status === "syncing" ? "animate-spin" : ""} />
+          {statusMeta.label}
         </span>
+        {connected && lastSyncedLabel && (
+          <span className="text-[12px]" style={{ color: COLORS.inkFaint }}>
+            Last confirmed sync: {lastSyncedLabel}
+          </span>
+        )}
       </div>
+
       <p className="text-[12.5px] mb-4" style={{ color: COLORS.inkSoft }}>
         {connected
-          ? `Signed in as ${user?.email || "your account"}. Your data backs up to the MediSense server automatically.`
-          : "Create a free account to back up your data and pick up where you left off on another device."}
+          ? `Signed in as ${user?.email || "your account"}. Health data persists locally offline and syncs across your devices with conflict protection.`
+          : API_BASE
+            ? "Sign in or create an account to back up your health history and pick up where you left off on another device."
+            : "This browser holds your local copy. Sign in or create an account to manage device recovery and prepare data for cross-device sync."}
       </p>
-      {!connected && (
+
+      {connected ? (
+        <div className="space-y-3">
+          {syncState.status === "conflict" && (
+            <div className="p-3.5 rounded-[14px]" style={{ background: COLORS.warningSoft, color: COLORS.amber }}>
+              <div className="font-semibold text-[13px] mb-1">Newer version exists on another device</div>
+              <p className="text-[12px] mb-3 opacity-90">
+                Server records were updated more recently ({formatSyncTime(syncState.conflict?.serverUpdatedAt) || "recently"}). Choose which copy to keep without losing updates silently.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={resolveUseServer}
+                  disabled={busy}
+                  className="text-[12px] font-semibold px-3 py-1.5 rounded-[9px] text-white"
+                  style={{ background: COLORS.primary }}
+                >
+                  Use server copy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleManualSync("push", true)}
+                  disabled={busy}
+                  className="text-[12px] font-semibold px-3 py-1.5 rounded-[9px] border"
+                  style={{ borderColor: COLORS.amber, color: COLORS.amber, background: COLORS.card }}
+                >
+                  Keep & push this device
+                </button>
+              </div>
+            </div>
+          )}
+
+          {syncState.status === "error" && syncState.error && (
+            <div className="p-3 rounded-[12px] text-[12px] flex items-center justify-between gap-2 flex-wrap" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}>
+              <span>{syncState.error}</span>
+              <button type="button" onClick={() => handleManualSync("auto")} className="font-semibold underline">
+                Retry
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => handleManualSync("auto")}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 text-[12.5px] font-medium px-3.5 py-2 rounded-[10px] border disabled:opacity-50"
+              style={{ borderColor: COLORS.hair, color: COLORS.primaryDark }}
+            >
+              <RefreshCw size={13} className={busy ? "animate-spin" : ""} /> Pull latest from server
+            </button>
+            <button
+              type="button"
+              onClick={() => handleManualSync("push")}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 text-[12.5px] font-medium px-3.5 py-2 rounded-[10px] text-white disabled:opacity-50"
+              style={{ background: COLORS.primary }}
+            >
+              Back up this device
+            </button>
+          </div>
+        </div>
+      ) : (
         <div>
           <div className="flex mb-3 rounded-[14px] p-1 gap-1" style={{ background: COLORS.mint }}>
             {["login", "register"].map((m) => (
-              <button key={m} onClick={() => { setMode(m); setError(""); }}
+              <button
+                key={m}
+                type="button"
+                onClick={() => { setMode(m); setError(""); }}
                 className="flex-1 text-[13px] font-medium py-2 rounded-[10px]"
-                style={{ background: mode === m ? COLORS.card : "transparent", color: mode === m ? COLORS.primaryDark : COLORS.inkSoft }}>
+                style={{ background: mode === m ? COLORS.card : "transparent", color: mode === m ? COLORS.primaryDark : COLORS.inkSoft }}
+              >
                 {m === "login" ? "Sign in" : "Create account"}
               </button>
             ))}
@@ -176,12 +356,37 @@ export function AccountSyncCard({ data, setData }) {
           <div className="space-y-2.5">
             {mode === "register" && <Field label="Name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" />}
             <Field label="Email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" type="email" />
-            <Field label="Password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="At least 8 characters" type="password" />
+            <label className="block">
+              <div className="text-[12.5px] font-medium mb-1" style={{ color: COLORS.inkSoft }}>Password</div>
+              <div className="relative flex items-center">
+                <input
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="At least 8 characters"
+                  type={showPw ? "text" : "password"}
+                  className="w-full px-3.5 py-2.5 pr-10 rounded-[12px] text-[14px] border outline-none"
+                  style={{ borderColor: COLORS.hair, background: COLORS.card, color: COLORS.ink }}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPw((v) => !v)}
+                  aria-label={showPw ? "Hide password" : "Show password"}
+                  className="absolute right-2.5 p-1 rounded"
+                  style={{ color: COLORS.inkFaint }}
+                >
+                  {showPw ? <EyeOff size={15} /> : <Eye size={15} />}
+                </button>
+              </div>
+            </label>
           </div>
           {error && <div className="text-[12.5px] mt-2" style={{ color: COLORS.coral }}>{error}</div>}
-          <button onClick={submit} disabled={busy}
+          <button
+            type="button"
+            onClick={submit}
+            disabled={busy}
             className="text-[13px] font-medium px-4 py-2.5 rounded-full text-white mt-3 disabled:opacity-50"
-            style={{ background: COLORS.primary }}>
+            style={{ background: COLORS.primary }}
+          >
             {busy ? "Please wait…" : mode === "login" ? "Sign in & sync" : "Create account & sync"}
           </button>
         </div>
@@ -441,18 +646,36 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
 
   const [perm, setPerm] = useState(() => getNotificationPermission());
   const [pushBusy, setPushBusy] = useState(false);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        if ("serviceWorker" in navigator && "PushManager" in window) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const sub = await reg?.pushManager?.getSubscription();
+          if (active) setPushSubscribed(Boolean(sub));
+        }
+      } catch {}
+    })();
+    return () => { active = false; };
+  }, [perm]);
 
   const enablePush = async () => {
     setPushBusy(true);
     try {
       const res = await enableNotificationsAndPush();
       setPerm(getNotificationPermission());
-      if (res.pushSubscribed) toast("Web Push reminders enabled on server");
-      else if (res.vapidUnavailable) toast("Foreground browser alerts enabled (Web Push VAPID not configured on server)");
-      else toast("Browser notifications enabled for foreground reminders");
+      setPushSubscribed(Boolean(res.pushSubscribed));
+      if (res.pushSubscribed) {
+        toast("Background Web Push reminders enabled", "success", { groupKey: "push-reminders" });
+      } else {
+        toast("In-browser reminders allowed (open tab required; Web Push requires VAPID & server)", "info", { groupKey: "push-reminders" });
+      }
     } catch (err) {
       setPerm(getNotificationPermission());
-      toast(err.message || "Could not enable notifications", "warning");
+      toast(err.message || "Could not enable notifications", "warning", { groupKey: "push-reminders" });
     } finally {
       setPushBusy(false);
     }
@@ -462,7 +685,8 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
     setPushBusy(true);
     try {
       await disablePushNotifications();
-      toast("Push subscription removed", "warning");
+      setPushSubscribed(false);
+      toast("Background Web Push subscription removed", "warning", { groupKey: "push-reminders" });
     } finally {
       setPushBusy(false);
     }
@@ -470,10 +694,16 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
 
   const testPush = async () => {
     try {
-      await triggerTestNotification("MediSense test reminder: Time for your scheduled dose check.");
-      toast("Test notification triggered");
+      const res = await triggerTestNotification("MediSense test reminder: Time for your scheduled dose check.");
+      toast(
+        res?.mode === "push"
+          ? "Background Web Push test dispatched"
+          : "In-browser test reminder displayed",
+        "info",
+        { groupKey: "push-reminders" }
+      );
     } catch (err) {
-      toast(err.message || "Could not send test notification", "warning");
+      toast(err.message || "Could not send test notification", "warning", { groupKey: "push-reminders" });
     }
   };
 
@@ -525,29 +755,50 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
 
       {/* Push reminders */}
       <SectionCard icon={Bell} title="Browser & Push Reminders">
-        <div className="flex items-center gap-2 mb-3">
-          <span className="text-[12px] font-medium px-2.5 py-1 rounded-full" style={{ background: permBg, color: permColor }}>{permLabel}</span>
+        <div className="flex flex-wrap items-center gap-2 mb-3">
+          <span className="text-[12px] font-medium px-2.5 py-1 rounded-full" style={{ background: permBg, color: permColor }}>
+            Permission: {permLabel}
+          </span>
+          {perm === "granted" && (
+            <span
+              className="text-[12px] font-medium px-2.5 py-1 rounded-full"
+              style={{
+                background: pushSubscribed ? COLORS.successSoft : COLORS.infoSoft,
+                color: pushSubscribed ? COLORS.success : COLORS.info,
+              }}
+            >
+              {pushSubscribed ? "Background Web Push active" : "Foreground in-tab only"}
+            </span>
+          )}
         </div>
-        <p className="text-[12.5px] mb-4" style={{ color: COLORS.inkSoft }}>
-          Receive dose-time browser reminders while MediSense is open, plus optional background Web Push notifications.
+        <p className="text-[12.5px] mb-2" style={{ color: COLORS.inkSoft }}>
+          {perm === "denied"
+            ? "Browser notifications are blocked for this site. Re-enable permission in your browser's site settings to receive medication reminders."
+            : perm !== "granted"
+              ? "Permissions are never requested automatically. Enable below for scheduled medication dose-time alerts while MediSense is open, and optional background Web Push when signed in with server VAPID keys."
+              : pushSubscribed
+                ? "Both in-tab medication reminders and background Web Push notifications are active for this device."
+                : "In-tab reminders fire while MediSense stays open. Background Web Push works only when subscribed to a signed-in server with VAPID keys configured."}
         </p>
-        <div className="flex flex-wrap gap-2.5">
+        <div className="flex flex-wrap gap-2.5 mt-3">
           {perm !== "granted" ? (
             <button onClick={enablePush} disabled={pushBusy || perm === "unsupported" || perm === "denied"}
               className="text-[13px] font-medium px-4 py-2 rounded-[10px] text-white disabled:opacity-45" style={{ background: COLORS.primary }}>
-              {pushBusy ? "Enabling…" : "Enable notifications"}
+              {pushBusy ? "Requesting…" : "Enable notifications"}
             </button>
           ) : (
             <>
-              <button onClick={enablePush} disabled={pushBusy} className="text-[13px] font-medium px-4 py-2 rounded-[10px] text-white" style={{ background: COLORS.primary }}>
-                {pushBusy ? "Syncing…" : "Sync Web Push"}
+              <button onClick={enablePush} disabled={pushBusy || !isAccountConnected()} className="text-[13px] font-medium px-4 py-2 rounded-[10px] text-white disabled:opacity-45" style={{ background: COLORS.primary }}>
+                {pushBusy ? "Syncing…" : pushSubscribed ? "Refresh Web Push" : "Enable background Web Push"}
               </button>
               <button onClick={testPush} className="text-[13px] font-medium px-4 py-2 rounded-[10px] border" style={{ borderColor: COLORS.hair, color: COLORS.primaryDark }}>
                 Send test reminder
               </button>
-              <button onClick={disablePush} disabled={pushBusy} className="text-[13px] font-medium px-4 py-2 rounded-[10px] border" style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}>
-                Disable push
-              </button>
+              {pushSubscribed && (
+                <button onClick={disablePush} disabled={pushBusy} className="text-[13px] font-medium px-4 py-2 rounded-[10px] border" style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}>
+                  Unsubscribe push
+                </button>
+              )}
             </>
           )}
         </div>
@@ -604,7 +855,11 @@ export function PrivacyCenter({ patient, updatePatient, data, onAccountDeleted }
       );
       return { ...p, dataSources };
     });
-    toast(willConnect ? `${source.name} connected` : `${source.name} disconnected`, willConnect ? "success" : "warning");
+    toast(
+      willConnect ? `${source.name} connected` : `${source.name} disconnected`,
+      willConnect ? "success" : "info",
+      { groupKey: `data-source-${id}` }
+    );
   };
 
   const toggleConsent = async (consentType, currentlyGranted) => {
@@ -794,29 +1049,47 @@ export function PrivacyCenter({ patient, updatePatient, data, onAccountDeleted }
       )}
 
       {/* DPDP Grievance Officer info card */}
-      <div className="rounded-[20px] p-5 mb-5" style={{ background: COLORS.infoSoft, border: `1px solid ${COLORS.info}30` }}>
-        <div className="flex items-center gap-2 mb-3">
-          <ShieldCheck size={18} color={COLORS.info} />
-          <span className="font-semibold text-[14.5px]" style={{ color: COLORS.ink }}>DPDP Act, 2023 — Statutory Rights & Grievance Redressal</span>
-        </div>
-        <p className="text-[12.5px] mb-3 leading-relaxed" style={{ color: COLORS.inkSoft }}>
-          Under the Digital Personal Data Protection Act, 2023, you hold the Right to Access, Right to Correction and Erasure, Right of Grievance Redressal, and Right to Nominate.
-        </p>
-        <div className="p-4 rounded-[14px]" style={{ background: COLORS.card, border: `1px solid ${COLORS.hair}` }}>
-          <div className="flex items-center justify-between mb-2">
-            <span className="font-semibold text-[13px]" style={{ color: COLORS.ink }}>Data Protection Grievance Officer</span>
-            <span className="text-[10.5px] px-2 py-0.5 rounded-full font-medium" style={{ background: COLORS.warningSoft, color: COLORS.amber, border: `1px solid ${COLORS.hair}` }}>
-              Pending Configuration
-            </span>
+      {(() => {
+        const dpoEmail = privacySummary?.dpoContact?.email || import.meta.env.VITE_DPO_EMAIL || "";
+        const dpoName = privacySummary?.dpoContact?.name || import.meta.env.VITE_DPO_NAME || "MediSense Privacy & Legal Compliance";
+        const dpoConfigured = Boolean(privacySummary?.dpoConfigured || dpoEmail);
+        return (
+          <div className="rounded-[20px] p-5 mb-5" style={{ background: COLORS.infoSoft, border: `1px solid ${COLORS.info}30` }}>
+            <div className="flex items-center gap-2 mb-3">
+              <ShieldCheck size={18} color={COLORS.info} />
+              <span className="font-semibold text-[14.5px]" style={{ color: COLORS.ink }}>DPDP Act, 2023 — Statutory Rights & Grievance Redressal</span>
+            </div>
+            <p className="text-[12.5px] mb-3 leading-relaxed" style={{ color: COLORS.inkSoft }}>
+              Under the Digital Personal Data Protection Act, 2023, you hold the Right to Access, Right to Correction and Erasure, Right of Grievance Redressal, and Right to Nominate.
+            </p>
+            <div className="p-4 rounded-[14px]" style={{ background: COLORS.card, border: `1px solid ${COLORS.hair}` }}>
+              <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+                <span className="font-semibold text-[13px]" style={{ color: COLORS.ink }}>Data Protection Grievance Officer</span>
+                <span
+                  className="text-[11px] px-2.5 py-0.5 rounded-full font-medium"
+                  style={{
+                    background: dpoConfigured ? COLORS.successSoft : COLORS.surface2,
+                    color: dpoConfigured ? COLORS.success : COLORS.inkSoft,
+                    border: `1px solid ${COLORS.hair}`,
+                  }}
+                >
+                  {dpoConfigured ? "Designated Desk Active" : "Deployment Config Required"}
+                </span>
+              </div>
+              <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>Designated Desk: {dpoName}</div>
+              <div className="text-[12.5px] mt-1" style={{ color: COLORS.inkSoft }}>
+                Contact:{" "}
+                <span className="font-mono text-[11.5px]" style={{ color: COLORS.primaryDark }}>
+                  {dpoEmail || "Set DPO_EMAIL in server env before production onboarding"}
+                </span>
+              </div>
+              <div className="text-[11px] mt-2" style={{ color: COLORS.inkFaint }}>
+                Statutory Response SLA: Within 72 business hours for grievance escalations.
+              </div>
+            </div>
           </div>
-          <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>Designated Desk: MediSense Privacy & Legal Compliance</div>
-          <div className="text-[12.5px] mt-1" style={{ color: COLORS.inkSoft }}>
-            Contact: <span className="font-mono text-[11.5px]" style={{ color: COLORS.primaryDark }}>{import.meta.env.VITE_DPO_EMAIL || "dpo-compliance@medisense.example"}</span>
-          </div>
-          <div className="text-[11px] mt-2" style={{ color: COLORS.inkFaint }}>* A confirmed Grievance Redressal Officer must be configured before onboarding live patient data (DPDP Act, 2023 §6).</div>
-          <div className="text-[11px] mt-0.5" style={{ color: COLORS.inkFaint }}>Statutory Response SLA: Within 72 business hours for grievance escalations.</div>
-        </div>
-      </div>
+        );
+      })()}
     </div>
   );
 }

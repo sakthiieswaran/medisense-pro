@@ -5,7 +5,11 @@
  * enforces strict production security boundaries, rejects weak or placeholder
  * secrets, and never prints secret values to logs or error messages.
  */
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import * as webpush from "web-push";
+
+const __configDir = path.dirname(fileURLToPath(import.meta.url));
 
 const VALID_NODE_ENVS = new Set(["development", "test", "production"]);
 const DEFAULT_DEV_ORIGINS = [
@@ -199,18 +203,40 @@ function parseCorsOrigins(rawOrigin, nodeEnv) {
   return [...new Set(normalized)];
 }
 
-function resolveGeminiConfig(env, isProd) {
-  const rawKey = String(env.GEMINI_API_KEY || "").trim();
-  const model = String(env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const DEPRECATED_GEMINI_MODELS = /^(gemini-1\.[05]|gemini-2\.[05])(-|$)/i;
 
-  if (!MODEL_RE.test(model)) {
+function resolveGeminiConfig(env, isProd, options = {}) {
+  const rawKey = String(options.geminiApiKey ?? env.GEMINI_API_KEY ?? "").trim();
+  const requestedModel = String(options.geminiModel ?? env.GEMINI_MODEL ?? "gemini-3.8-flash").trim();
+
+  if (!MODEL_RE.test(requestedModel)) {
     throw new Error(
       "[medisense-config] FATAL: GEMINI_MODEL contains invalid characters."
     );
   }
 
+  let model = requestedModel;
+  if (DEPRECATED_GEMINI_MODELS.test(requestedModel)) {
+    console.warn(
+      `[medisense-config] NOTICE: Deprecated model "${requestedModel}" replaced with supported "gemini-3.8-flash".`
+    );
+    model = "gemini-3.8-flash";
+  }
+
+  const rawTimeout = options.aiTimeoutMs ?? env.AI_TIMEOUT_MS;
+  let timeoutMs = 25000;
+  if (rawTimeout !== undefined && rawTimeout !== null && String(rawTimeout).trim() !== "") {
+    const parsedTimeout = Number(rawTimeout);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout < 50 || parsedTimeout > 120000) {
+      throw new Error(
+        "[medisense-config] FATAL: AI_TIMEOUT_MS must be between 50 and 120000 milliseconds."
+      );
+    }
+    timeoutMs = Math.round(parsedTimeout);
+  }
+
   if (!rawKey) {
-    return { configured: false, apiKey: null, model };
+    return { configured: false, apiKey: null, model, timeoutMs };
   }
 
   if (isPlaceholder(rawKey, PLACEHOLDER_API_PATTERNS) || /\s/.test(rawKey) || rawKey.length < 20) {
@@ -222,10 +248,10 @@ function resolveGeminiConfig(env, isProd) {
     console.warn(
       "[medisense-config] WARNING: GEMINI_API_KEY appears incomplete/placeholder; AI endpoints will remain disabled until configured."
     );
-    return { configured: false, apiKey: null, model };
+    return { configured: false, apiKey: null, model, timeoutMs };
   }
 
-  return { configured: true, apiKey: rawKey, model };
+  return { configured: true, apiKey: rawKey, model, timeoutMs };
 }
 
 function resolveSupabaseConfig(env, isProd) {
@@ -425,6 +451,69 @@ function resolveResendConfig(env, nodeEnv) {
   };
 }
 
+function resolveStorageAndBackupConfig(env, isProd, options = {}) {
+  const defaultRoot = __configDir;
+  const rawDataDir = String(options.dataDir ?? env.DATA_DIR ?? "").trim();
+  const rawDbPath = String(options.dbPath ?? env.DB_PATH ?? "").trim();
+  const rawUploadsDir = String(options.uploadsDir ?? env.UPLOADS_DIR ?? "").trim();
+  const rawBackupDir = String(options.backupDir ?? env.BACKUP_DIR ?? "").trim();
+
+  const dataDir = rawDataDir
+    ? path.resolve(rawDataDir)
+    : rawDbPath && rawDbPath !== ":memory:"
+      ? path.dirname(path.resolve(rawDbPath))
+      : path.join(defaultRoot, "data");
+
+  const dbPath = rawDbPath
+    ? rawDbPath === ":memory:"
+      ? ":memory:"
+      : path.resolve(rawDbPath)
+    : path.join(dataDir, "medisense.sqlite");
+
+  const uploadsDir = rawUploadsDir
+    ? path.resolve(rawUploadsDir)
+    : rawDataDir
+      ? path.join(dataDir, "uploads")
+      : path.join(defaultRoot, "uploads");
+
+  const backupDir = rawBackupDir
+    ? path.resolve(rawBackupDir)
+    : rawDataDir
+      ? path.join(dataDir, "backups")
+      : path.join(defaultRoot, "backups");
+
+  const backupEnabled =
+    options.backupEnabled !== undefined
+      ? Boolean(options.backupEnabled)
+      : parseBoolEnv(env.BACKUP_ENABLED, "BACKUP_ENABLED", isProd);
+
+  const rawInterval = Number(options.backupIntervalHours ?? env.BACKUP_INTERVAL_HOURS ?? 24);
+  const backupIntervalHours =
+    Number.isFinite(rawInterval) && rawInterval > 0 ? Math.min(rawInterval, 720) : 24;
+
+  const rawRetention = Number(options.backupRetentionCount ?? env.BACKUP_RETENTION_COUNT ?? 14);
+  const backupRetentionCount =
+    Number.isInteger(rawRetention) && rawRetention >= 1 ? Math.min(rawRetention, 365) : 14;
+
+  const persistentDiskConfigured = Boolean(rawDataDir || (rawDbPath && rawDbPath !== ":memory:"));
+  if (isProd && !persistentDiskConfigured) {
+    console.warn(
+      "[medisense-config] NOTICE: DATA_DIR / DB_PATH is unset in production — ensure the server directory resides on durable storage rather than an ephemeral container disk."
+    );
+  }
+
+  return {
+    dataDir,
+    dbPath,
+    uploadsDir,
+    backupDir,
+    persistentDiskConfigured,
+    backupEnabled,
+    backupIntervalHours,
+    backupRetentionCount,
+  };
+}
+
 /**
  * Validates and normalizes all server environment configuration.
  * Throws descriptive errors (never containing secrets) when invalid.
@@ -492,11 +581,12 @@ export function validateConfig(env = process.env, options = {}) {
     );
   }
 
-  const gemini = resolveGeminiConfig(env, isProd);
+  const gemini = resolveGeminiConfig(env, isProd, options);
   const supabase = resolveSupabaseConfig(env, isProd);
   const vapid = resolveVapidConfig(env, isProd);
   const smtp = resolveSmtpConfig(env);
   const resend = options.resend !== undefined ? options.resend : resolveResendConfig(env, nodeEnv);
+  const storage = resolveStorageAndBackupConfig(env, isProd, options);
 
   return {
     nodeEnv,
@@ -516,6 +606,7 @@ export function validateConfig(env = process.env, options = {}) {
     vapid,
     smtp,
     resend,
+    storage,
   };
 }
 
@@ -525,6 +616,7 @@ export function validateConfig(env = process.env, options = {}) {
 export function publicHealthConfig(config) {
   return {
     storage: "sqlite",
+    persistentStorageConfigured: Boolean(config.storage?.persistentDiskConfigured || config.supabase?.configured),
     aiConfigured: Boolean(config.gemini?.configured),
     supabaseConfigured: Boolean(config.supabase?.configured),
     pushConfigured: Boolean(config.vapid?.configured || !config.isProd),
@@ -532,5 +624,6 @@ export function publicHealthConfig(config) {
     resendConfigured: Boolean(config.resend?.configured),
     emailConfigured: Boolean(config.resend?.configured || config.smtp?.configured),
     openFdaEnabled: Boolean(config.enableOpenFdaLookup),
+    backupEnabled: Boolean(config.storage?.backupEnabled),
   };
 }

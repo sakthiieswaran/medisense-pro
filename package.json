@@ -2,6 +2,10 @@
   "name": "medisense",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <25.0.0"
+  },
   "description": "MediSense — personal healthcare management platform",
   "scripts": {
     "build": "npm --prefix medisense-app run build",
@@ -10,6 +14,7 @@
     "server": "npm --prefix medisense-app/server start"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "resend": "^6.39.0"
   }
 }

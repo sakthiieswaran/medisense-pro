@@ -1,0 +1,64 @@
+services:
+  - type: web
+    name: medisense-api
+    runtime: node
+    plan: starter
+    region: oregon
+    rootDir: medisense-app/server
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: medisense-data
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4000"
+      - key: DATA_DIR
+        value: /var/data
+      - key: ENABLE_DEMO_ACCOUNTS
+        value: "false"
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: JWT_EXPIRY
+        value: 12h
+      - key: SESSION_IDLE_TIMEOUT_MINUTES
+        value: "30"
+      - key: SESSION_ABSOLUTE_LIFETIME_HOURS
+        value: "12"
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_INTERVAL_HOURS
+        value: "24"
+      - key: BACKUP_RETENTION_COUNT
+        value: "14"
+      - key: ENABLE_OPENFDA_LOOKUP
+        value: "true"
+      - key: JWT_SECRET
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: RESET_TOKEN_SECRET
+        sync: false
+      - key: DOCTOR_INVITE_CODE
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: DPO_NAME
+        sync: false
+      - key: DPO_EMAIL
+        sync: false

@@ -9,7 +9,7 @@ import {
   Field, Select, ConfirmButton, fmtDate, to12h, addDays, todayISO, dayOfWeek, toast, uid, computeRefillInfo,
 } from "../shared.jsx";
 import { todaysSchedule, computeAdherence } from "../data/seed.js";
-import { checkInteraction, checkAllergyAlerts, INTERACTION_DB } from "../data/interactions.js";
+import { checkInteraction, checkAllergyAlerts, INTERACTION_DB, INTERACTION_REFERENCE_META, areSameSubstance, analyzeRegimenLocal } from "../data/interactions.js";
 import { adherenceBreakdown, adherenceTimePattern, generateInsights, CATEGORIES } from "../data/healthRecords.js";
 import { isConnected, checkInteractionsServer } from "../apiStorage.js";
 import MedicationCalendar from "./MedicationCalendar.jsx";
@@ -643,10 +643,25 @@ const KNOWN_REFERENCE_SUBSTANCES = Array.from(
 
 function Interactions({ patient }) {
   const [activeOnly, setActiveOnly] = useState(true);
-  const patientMeds = useMemo(
-    () => patient.medications.filter((m) => (activeOnly ? m.active !== false : true)).map((m) => m.name),
+  const [mode, setMode] = useState("pair"); // "pair" | "regimen"
+
+  const patientMedObjects = useMemo(
+    () => patient.medications.filter((m) => (activeOnly ? m.active !== false : true)),
     [patient.medications, activeOnly]
   );
+  const patientMeds = useMemo(
+    () => Array.from(new Set(patientMedObjects.map((m) => m.name).filter(Boolean))),
+    [patientMedObjects]
+  );
+  const medDetailByName = useMemo(() => {
+    const map = new Map();
+    for (const m of patientMedObjects) {
+      if (!m?.name) continue;
+      map.set(m.name.toLowerCase().trim(), m);
+    }
+    return map;
+  }, [patientMedObjects]);
+
   const selectable = useMemo(
     () => Array.from(new Set([...patientMeds, ...KNOWN_REFERENCE_SUBSTANCES])),
     [patientMeds]
@@ -654,122 +669,490 @@ function Interactions({ patient }) {
 
   const [a, setA] = useState(patientMeds[0] || selectable[0] || "");
   const [b, setB] = useState(patientMeds[1] || selectable[1] || "");
-  const [result, setResult] = useState(null);
-  const [allergyAlerts, setAllergyAlerts] = useState([]);
-  const [checked, setChecked] = useState(false);
+  const [regimenSelection, setRegimenSelection] = useState(() => patientMeds.slice(0, 8));
+  const [analysis, setAnalysis] = useState(null);
   const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
+  const [liveFallbackNotice, setLiveFallbackNotice] = useState("");
 
   useEffect(() => {
     if (patientMeds.length >= 1 && !selectable.includes(a)) setA(patientMeds[0]);
     if (patientMeds.length >= 2 && !selectable.includes(b)) setB(patientMeds[1]);
+    setRegimenSelection((prev) => {
+      const kept = prev.filter((name) => selectable.includes(name));
+      return kept.length >= 2 ? kept : patientMeds.slice(0, 8);
+    });
   }, [patientMeds, selectable, a, b]);
 
-  const run = async () => {
+  const samePairSelected = mode === "pair" && areSameSubstance(a, b);
+  const uniqueRegimenCount = useMemo(() => {
+    const seen = new Set();
+    for (const raw of regimenSelection) {
+      const norm = String(raw || "").toLowerCase().replace(/\s*\([^)]*\)/g, "").replace(/\b\d+\s*(mg|mcg|g|ml|iu|units?)\b/gi, "").trim();
+      if (norm) seen.add(norm);
+    }
+    return seen.size;
+  }, [regimenSelection]);
+
+  const toggleRegimenMed = (name) => {
+    setRegimenSelection((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+    );
+    setCheckError("");
+  };
+
+  const describeSubstance = (name) => {
+    const med = medDetailByName.get(String(name || "").toLowerCase().trim());
+    if (!med) return name;
+    const extra = [med.dose, med.ingredient || med.generic].filter(Boolean).join(" · ");
+    return extra ? `${med.name} (${extra})` : med.name;
+  };
+
+  const runCheck = async () => {
+    setCheckError("");
+    setLiveFallbackNotice("");
+
+    const selectedDrugs = mode === "pair" ? [a, b] : regimenSelection;
+    if (mode === "pair" && (!a || !b || areSameSubstance(a, b))) {
+      setCheckError("Select two different medicines or substances to compare interactions.");
+      return;
+    }
+    if (mode === "regimen" && uniqueRegimenCount < 2) {
+      setCheckError("Select at least 2 distinct medicines to run a regimen interaction check.");
+      return;
+    }
+
     setChecking(true);
     try {
-      let pair = null;
-      let allergies = checkAllergyAlerts([a, b], patient.records?.allergies, patient.allergies);
-      if (isConnected()) {
-        try {
-          const srv = await checkInteractionsServer({
-            drugA: a,
-            drugB: b,
-            medications: [a, b],
-            allergies: patient.records?.allergies || [],
-            legacyAllergyText: patient.allergies || "",
-          });
-          pair = srv.pairResult;
-          allergies = srv.allergyAlerts || allergies;
-        } catch {
-          pair = checkInteraction(a, b);
+      const payload =
+        mode === "pair"
+          ? {
+              drugA: a,
+              drugB: b,
+              medications: [a, b],
+              allergies: patient.records?.allergies || [],
+              legacyAllergyText: patient.allergies || "",
+            }
+          : {
+              selectedDrugs,
+              medications: selectedDrugs,
+              allergies: patient.records?.allergies || [],
+              legacyAllergyText: patient.allergies || "",
+            };
+
+      try {
+        const srv = await checkInteractionsServer(payload);
+        setAnalysis({
+          mode,
+          substances: srv.substancesChecked || selectedDrugs.map((raw) => ({ raw })),
+          pairResult: srv.pairResult || null,
+          pairVerificationStatus: srv.pairVerificationStatus || (srv.pairResult ? "verified_curated" : "not_listed"),
+          sourceUpdatedAt: srv.sourceUpdatedAt || srv.curatedMeta?.lastReviewed || INTERACTION_REFERENCE_META.lastReviewed,
+          pairWarnings: srv.pairWarnings || [],
+          uncheckedPairs: srv.uncheckedPairs || [],
+          allergyAlerts: srv.allergyAlerts || [],
+          openFdaStatus: srv.openFdaStatus || "skipped",
+          curatedMeta: srv.curatedMeta || INTERACTION_REFERENCE_META,
+          sourceOrigin: "server",
+        });
+      } catch (err) {
+        if (err?.code === "SAME_SUBSTANCE" || err?.status === 400) {
+          setCheckError(err.message || "Select two different substances to compare.");
+          return;
         }
-      } else {
-        pair = checkInteraction(a, b);
+        const local = analyzeRegimenLocal(
+          selectedDrugs,
+          patient.records?.allergies || [],
+          patient.allergies || ""
+        );
+        const warnings = local.pairResults
+          .filter((p) => p.match)
+          .map((p) => ({
+            a: p.drugA,
+            b: p.drugB,
+            ...p.match,
+            verificationStatus: p.verificationStatus,
+            sourceUpdatedAt: p.sourceUpdatedAt,
+          }));
+        const unchecked = local.pairResults
+          .filter((p) => !p.match)
+          .map((p) => ({ a: p.drugA, b: p.drugB, status: p.verificationStatus }));
+        const firstHit = local.pairResults[0]?.match || null;
+        setLiveFallbackNotice(
+          isConnected()
+            ? "Live openFDA check was unreachable right now — showing curated offline reference results."
+            : "Offline browser mode — showing curated FDA labeling subset only (live openFDA requires network/server)."
+        );
+        setAnalysis({
+          mode,
+          substances: local.substances,
+          pairResult: mode === "pair" ? firstHit : null,
+          pairVerificationStatus: mode === "pair" ? (firstHit ? "verified_curated" : "not_listed") : undefined,
+          sourceUpdatedAt: INTERACTION_REFERENCE_META.lastReviewed,
+          pairWarnings: warnings,
+          uncheckedPairs: unchecked,
+          allergyAlerts: local.allergyAlerts,
+          openFdaStatus: "unavailable",
+          curatedMeta: local.curatedMeta,
+          sourceOrigin: "local_fallback",
+        });
       }
-      setResult(pair);
-      setAllergyAlerts(allergies);
-      setChecked(true);
     } finally {
       setChecking(false);
     }
   };
 
   const levelStyle = (level) => {
-    if (level === "High risk") return { bg: COLORS.dangerSoft, fg: COLORS.coral, icon: AlertTriangle };
-    if (level === "Moderate caution") return { bg: COLORS.warningSoft, fg: COLORS.amber, icon: ShieldAlert };
-    return { bg: COLORS.successSoft, fg: COLORS.success, icon: ShieldCheck };
+    if (level === "High risk") return { bg: COLORS.dangerSoft, fg: COLORS.coral, icon: AlertTriangle, label: "Major / High Risk" };
+    if (level === "Moderate caution") return { bg: COLORS.warningSoft, fg: COLORS.amber, icon: ShieldAlert, label: "Moderate Caution" };
+    return { bg: COLORS.successSoft, fg: COLORS.success, icon: ShieldCheck, label: "No Known Curated Risk" };
+  };
+
+  const verificationLabel = (status) => {
+    if (status === "verified_openfda") return "Verified via openFDA Drug Labeling API";
+    if (status === "verified_curated") return "Verified in MediSense Curated Labeling Subset";
+    if (status === "openfda_unavailable") return "Live openFDA Unavailable · Not Listed Offline";
+    return "Not Listed in Verified Sources";
   };
 
   return (
     <div>
       <div className="flex items-center justify-between flex-wrap gap-2 mb-4">
-        <div className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full" style={{ background: COLORS.mint, color: COLORS.primaryDark }}>
-          <Info size={12} /> Curated FDA Drug Labeling reference {isConnected() ? "+ live openFDA fallback" : "(offline reference)"}
+        <div
+          className="inline-flex items-center gap-1.5 text-[12px] font-medium px-3 py-1 rounded-full"
+          style={{ background: COLORS.mint, color: COLORS.primaryDark }}
+        >
+          <Info size={12} />
+          Curated labeling subset ({INTERACTION_REFERENCE_META.curatedRuleCount} core pairs) + live openFDA lookup
         </div>
         <label className="inline-flex items-center gap-2 text-[12.5px]" style={{ color: COLORS.inkSoft }}>
-          <input type="checkbox" checked={activeOnly} onChange={(e) => setActiveOnly(e.target.checked)} style={{ accentColor: COLORS.primary }} />
+          <input
+            type="checkbox"
+            checked={activeOnly}
+            onChange={(e) => setActiveOnly(e.target.checked)}
+            style={{ accentColor: COLORS.primary }}
+          />
           Active medications only ({patientMeds.length})
         </label>
       </div>
 
       <Card className="p-5">
-        <div className="grid md:grid-cols-2 gap-4">
-          <label className="block">
-            <div className="text-[13px] font-medium mb-1">Medicine / Substance A</div>
-            <select value={a} onChange={(e) => setA(e.target.value)} className="w-full px-3 py-2.5 rounded-[14px] text-[14px] border outline-none" style={{ borderColor: COLORS.hair }}>
-              {selectable.map((m) => <option key={m}>{m}</option>)}
-            </select>
-          </label>
-          <label className="block">
-            <div className="text-[13px] font-medium mb-1">Medicine / Substance B</div>
-            <select value={b} onChange={(e) => setB(e.target.value)} className="w-full px-3 py-2.5 rounded-[14px] text-[14px] border outline-none" style={{ borderColor: COLORS.hair }}>
-              {selectable.map((m) => <option key={m}>{m}</option>)}
-            </select>
-          </label>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-4 pb-3 border-b" style={{ borderColor: COLORS.hair }}>
+          <div className="inline-flex rounded-[12px] p-1 gap-1" style={{ background: COLORS.surface2 }}>
+            <button
+              type="button"
+              onClick={() => { setMode("pair"); setCheckError(""); }}
+              className="px-3 py-1.5 rounded-[9px] text-[12.5px] font-medium transition-colors"
+              style={{
+                background: mode === "pair" ? "var(--color-card)" : "transparent",
+                color: mode === "pair" ? COLORS.primary : COLORS.inkSoft,
+                boxShadow: mode === "pair" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
+              }}
+            >
+              Compare 2 medicines
+            </button>
+            <button
+              type="button"
+              onClick={() => { setMode("regimen"); setCheckError(""); }}
+              className="px-3 py-1.5 rounded-[9px] text-[12.5px] font-medium transition-colors"
+              style={{
+                background: mode === "regimen" ? "var(--color-card)" : "transparent",
+                color: mode === "regimen" ? COLORS.primary : COLORS.inkSoft,
+                boxShadow: mode === "regimen" ? "0 1px 2px rgba(0,0,0,0.06)" : "none",
+              }}
+            >
+              Multi-substance check (2+)
+            </button>
+          </div>
+          {patientMedObjects.length > 0 && (
+            <span className="text-[12px]" style={{ color: COLORS.inkFaint }}>
+              {patientMedObjects.length} patient medicine{patientMedObjects.length === 1 ? "" : "s"} loaded
+            </span>
+          )}
         </div>
 
-        <button
-          onClick={run}
-          disabled={!a || !b || a === b || checking}
-          className="text-[13.5px] font-medium px-4 py-2.5 rounded-full text-white mt-4 disabled:opacity-40"
-          style={{ background: COLORS.primary }}
-        >
-          {checking ? "Checking…" : "Check interactions"}
-        </button>
+        {mode === "pair" ? (
+          <div className="grid sm:grid-cols-2 gap-4">
+            <label className="block">
+              <div className="text-[13px] font-medium mb-1">Medicine / Substance A</div>
+              <select
+                value={a}
+                onChange={(e) => { setA(e.target.value); setCheckError(""); }}
+                className="w-full px-3 py-2.5 rounded-[14px] text-[14px] border outline-none"
+                style={{ borderColor: COLORS.hair, background: "var(--color-card)", color: "var(--color-ink)" }}
+              >
+                {selectable.map((m) => (
+                  <option key={m} value={m}>{describeSubstance(m)}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block">
+              <div className="text-[13px] font-medium mb-1">Medicine / Substance B</div>
+              <select
+                value={b}
+                onChange={(e) => { setB(e.target.value); setCheckError(""); }}
+                className="w-full px-3 py-2.5 rounded-[14px] text-[14px] border outline-none"
+                style={{ borderColor: COLORS.hair, background: "var(--color-card)", color: "var(--color-ink)" }}
+              >
+                {selectable.map((m) => (
+                  <option key={m} value={m}>{describeSubstance(m)}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        ) : (
+          <div>
+            <div className="flex items-center justify-between flex-wrap gap-2 mb-2.5">
+              <div className="text-[13px] font-medium">
+                Select 2 or more medicines to cross-check ({uniqueRegimenCount} distinct selected)
+              </div>
+              <button
+                type="button"
+                onClick={() => { setRegimenSelection(patientMeds); setCheckError(""); }}
+                className="text-[12px] font-medium hover:underline"
+                style={{ color: COLORS.primary }}
+              >
+                Select all patient meds ({patientMeds.length})
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2 max-h-[190px] overflow-y-auto p-1">
+              {selectable.map((m) => {
+                const selected = regimenSelection.includes(m);
+                const isPatientMed = patientMeds.includes(m);
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => toggleRegimenMed(m)}
+                    className="px-3 py-1.5 rounded-full text-[12.5px] font-medium border transition-colors"
+                    style={{
+                      background: selected ? COLORS.primary : "var(--color-surface-2)",
+                      color: selected ? "#FFFFFF" : "var(--color-ink)",
+                      borderColor: selected ? COLORS.primary : COLORS.hair,
+                    }}
+                  >
+                    {describeSubstance(m)}{isPatientMed ? " · Rx" : ""}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
-        {checked && allergyAlerts.length > 0 && (
+        {samePairSelected && (
+          <div
+            role="status"
+            className="mt-3 p-3 rounded-[12px] text-[12.5px] flex items-center gap-2"
+            style={{ background: COLORS.warningSoft, color: COLORS.amber }}
+          >
+            <AlertTriangle size={14} className="flex-shrink-0" />
+            <span>Both selections refer to the same substance. Pick two different medicines to check interactions.</span>
+          </div>
+        )}
+
+        {checkError && (
+          <div
+            role="alert"
+            className="mt-3 p-3 rounded-[12px] text-[12.5px] flex items-center justify-between gap-2 flex-wrap"
+            style={{ background: COLORS.dangerSoft, color: COLORS.coral }}
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle size={14} className="flex-shrink-0" />
+              <span>{checkError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={runCheck}
+              className="text-[12px] font-semibold underline"
+              style={{ color: COLORS.coral }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3 mt-4">
+          <button
+            type="button"
+            onClick={runCheck}
+            disabled={checking || (mode === "pair" ? !a || !b || samePairSelected : uniqueRegimenCount < 2)}
+            className="text-[13.5px] font-medium px-4 py-2.5 rounded-full text-white disabled:opacity-40"
+            style={{ background: COLORS.primary }}
+          >
+            {checking ? "Checking FDA sources…" : mode === "pair" ? "Check interaction" : `Check regimen (${uniqueRegimenCount})`}
+          </button>
+          {analysis && !checking && (
+            <span className="text-[12px]" style={{ color: COLORS.inkFaint }}>
+              Reference reviewed: {analysis.curatedMeta?.lastReviewed || INTERACTION_REFERENCE_META.lastReviewed}
+            </span>
+          )}
+        </div>
+
+        {checking && (
+          <div className="mt-4 p-4 rounded-[16px] animate-pulse space-y-2" style={{ background: COLORS.surface2 }}>
+            <div className="h-4 w-48 rounded" style={{ background: COLORS.hair }} />
+            <div className="h-3 w-full rounded" style={{ background: COLORS.hair }} />
+            <div className="h-3 w-4/5 rounded" style={{ background: COLORS.hair }} />
+          </div>
+        )}
+
+        {!checking && liveFallbackNotice && (
+          <div
+            role="status"
+            className="mt-4 p-3 rounded-[12px] text-[12.5px] flex items-center justify-between gap-2 flex-wrap"
+            style={{ background: COLORS.warningSoft, color: COLORS.amber }}
+          >
+            <span>{liveFallbackNotice}</span>
+            <button type="button" onClick={runCheck} className="text-[12px] font-semibold underline">
+              Retry live check
+            </button>
+          </div>
+        )}
+
+        {!checking && analysis && analysis.allergyAlerts.length > 0 && (
           <div className="mt-4 p-4 rounded-[16px]" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}>
             <div className="font-semibold text-[14px] flex items-center gap-1.5">
               <AlertTriangle size={15} /> Allergy Cross-Reaction Alert
             </div>
-            {allergyAlerts.map((al, i) => (
-              <div key={i} className="text-[13px] mt-1">{al.reason}</div>
+            {analysis.allergyAlerts.map((al, i) => (
+              <div key={i} className="text-[13px] mt-1">
+                <strong>{al.medication}</strong> vs recorded <strong>{al.allergen}</strong> allergy: {al.reason}
+              </div>
             ))}
           </div>
         )}
 
-        {checked && (
-          result ? (
-            <div className="mt-4 p-4 rounded-[16px]" style={{ background: levelStyle(result.level).bg }}>
-              <div className="flex items-center gap-2 font-semibold text-[14.5px]" style={{ color: levelStyle(result.level).fg }}>
-                {React.createElement(levelStyle(result.level).icon, { size: 16 })} {result.level}
-                <span className="text-[12px] font-normal opacity-80">· {result.category}{result.source ? ` · ${result.source}` : ""}</span>
-              </div>
-              <div className="text-[13.5px] mt-2" style={{ color: levelStyle(result.level).fg }}>{result.explanation}</div>
-              <div className="text-[13px] mt-2 font-medium" style={{ color: levelStyle(result.level).fg }}>Recommended action: {result.recommendation}</div>
-            </div>
+        {!checking && analysis && analysis.mode === "pair" && (
+          analysis.pairResult ? (
+            (() => {
+              const st = levelStyle(analysis.pairResult.level);
+              const Icon = st.icon;
+              return (
+                <div className="mt-4 p-4 rounded-[16px]" style={{ background: st.bg }}>
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-[14.5px]" style={{ color: st.fg }}>
+                      <Icon size={16} />
+                      <span>{st.label}</span>
+                      <span className="text-[12px] font-normal opacity-85">
+                        · {describeSubstance(a)} + {describeSubstance(b)}
+                      </span>
+                    </div>
+                    <span
+                      className="text-[11px] font-medium px-2.5 py-0.5 rounded-full"
+                      style={{ background: "rgba(255,255,255,0.75)", color: st.fg }}
+                    >
+                      {verificationLabel(analysis.pairVerificationStatus)}
+                    </span>
+                  </div>
+                  <div className="text-[13.5px] mt-2.5 leading-relaxed" style={{ color: st.fg }}>
+                    {analysis.pairResult.explanation}
+                  </div>
+                  {analysis.pairResult.labelExcerpt && (
+                    <div
+                      className="text-[12px] mt-2.5 p-2.5 rounded-[10px]"
+                      style={{ background: "rgba(255,255,255,0.65)", color: "var(--color-ink)" }}
+                    >
+                      <strong>FDA Labeling Excerpt:</strong> {analysis.pairResult.labelExcerpt}
+                    </div>
+                  )}
+                  <div className="text-[13px] mt-2.5 font-medium" style={{ color: st.fg }}>
+                    Recommended next step: {analysis.pairResult.recommendation}
+                  </div>
+                  <div className="text-[11.5px] mt-2 opacity-80" style={{ color: st.fg }}>
+                    Source: {analysis.pairResult.source || "Verified FDA Labeling Reference"}
+                    {analysis.sourceUpdatedAt ? ` · Updated ${analysis.sourceUpdatedAt}` : ""}
+                    {analysis.pairResult.category ? ` · ${analysis.pairResult.category}` : ""}
+                  </div>
+                </div>
+              );
+            })()
           ) : (
             <div className="mt-4 p-4 rounded-[16px]" style={{ background: COLORS.mint }}>
+              <div className="flex items-center justify-between flex-wrap gap-2 mb-1.5">
+                <div className="font-semibold text-[13.5px]" style={{ color: COLORS.primaryDark }}>
+                  {verificationLabel(analysis.pairVerificationStatus)}
+                </div>
+                <span className="text-[11.5px]" style={{ color: COLORS.primaryDark }}>
+                  {describeSubstance(a)} + {describeSubstance(b)}
+                </span>
+              </div>
               <div className="text-[13.5px]" style={{ color: COLORS.primaryDark }}>
-                No known interaction found in MediSense's verified reference set for this pair. Absence of a listing does not guarantee safety — confirm with your pharmacist or doctor.
+                No documented interaction was found for this pair in MediSense's curated labeling subset
+                {analysis.openFdaStatus === "not_found" ? " or live openFDA generic drug labels" : ""}.
+                Because these sources do not cover every formulation, supplement, or brand, confirm with your pharmacist or prescriber before taking them together.
               </div>
             </div>
           )
         )}
+
+        {!checking && analysis && analysis.mode === "regimen" && (
+          <div className="mt-4 space-y-3">
+            {analysis.pairWarnings.length > 0 ? (
+              analysis.pairWarnings.map((pw, idx) => {
+                const st = levelStyle(pw.level);
+                const Icon = st.icon;
+                return (
+                  <div key={`${pw.a}-${pw.b}-${idx}`} className="p-4 rounded-[16px]" style={{ background: st.bg }}>
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2 font-semibold text-[14px]" style={{ color: st.fg }}>
+                        <Icon size={15} />
+                        <span>{describeSubstance(pw.a)} + {describeSubstance(pw.b)} — {st.label}</span>
+                      </div>
+                      <span
+                        className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+                        style={{ background: "rgba(255,255,255,0.75)", color: st.fg }}
+                      >
+                        {verificationLabel(pw.verificationStatus)}
+                      </span>
+                    </div>
+                    <div className="text-[13px] mt-1.5" style={{ color: st.fg }}>{pw.explanation}</div>
+                    {pw.labelExcerpt && (
+                      <div className="text-[12px] mt-2 p-2 rounded-[8px]" style={{ background: "rgba(255,255,255,0.65)", color: "var(--color-ink)" }}>
+                        <strong>FDA Labeling Excerpt:</strong> {pw.labelExcerpt}
+                      </div>
+                    )}
+                    <div className="text-[12.5px] mt-2 font-medium" style={{ color: st.fg }}>
+                      Next step: {pw.recommendation}
+                    </div>
+                    <div className="text-[11px] mt-1.5 opacity-80" style={{ color: st.fg }}>
+                      Source: {pw.source || "FDA Labeling"}
+                      {pw.sourceUpdatedAt ? ` · Updated ${pw.sourceUpdatedAt}` : ""}
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="p-4 rounded-[16px]" style={{ background: COLORS.mint, color: COLORS.primaryDark }}>
+                <div className="font-semibold text-[13.5px] mb-1">
+                  No verified pairwise alerts across the {analysis.substances.length} selected substances
+                </div>
+                <div className="text-[13px]">
+                  This result reflects MediSense's curated labeling subset
+                  {analysis.openFdaStatus !== "unavailable" ? " and checked openFDA labels" : ""}.
+                  It is not an exhaustive clinical database — ask a pharmacist or physician to review your full medication and supplement list.
+                </div>
+              </div>
+            )}
+
+            {analysis.uncheckedPairs.length > 0 && (
+              <div className="p-3 rounded-[12px] text-[12px]" style={{ background: COLORS.surface2, color: COLORS.inkSoft }}>
+                <strong>Pairs without a match ({analysis.uncheckedPairs.length}):</strong>{" "}
+                {analysis.uncheckedPairs.slice(0, 6).map((p) => `${p.a} + ${p.b}`).join("; ")}
+                {analysis.uncheckedPairs.length > 6 ? ` (+${analysis.uncheckedPairs.length - 6} more)` : ""}.
+                {" "}Absence of a listing does not confirm safety.
+              </div>
+            )}
+          </div>
+        )}
       </Card>
-      <p className="text-[12.5px] mt-4" style={{ color: COLORS.inkSoft }}>
-        Educational tool only — does not replace professional advice. Never stop, start, or change a prescription without consulting your doctor or pharmacist.
-      </p>
+
+      <div className="text-[12px] mt-4 space-y-1" style={{ color: COLORS.inkSoft }}>
+        <div>{INTERACTION_REFERENCE_META.scopeNote}</div>
+        <div>
+          Educational tool only — never start, stop, or adjust any prescribed dose without consulting your pharmacist or healthcare provider.
+        </div>
+      </div>
     </div>
   );
 }

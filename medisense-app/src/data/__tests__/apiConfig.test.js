@@ -33,4 +33,14 @@ describe("Frontend API base resolution", () => {
       )
     ).toBe("https://override.example.com");
   });
+
+  it("ignores accidental localhost VITE_API_URL when running on a remote HTTPS production hostname", () => {
+    expect(
+      resolveApiBase(
+        { PROD: true, VITE_API_URL: "http://localhost:4000" },
+        { location: { hostname: "medisense-pro.vercel.app" } },
+        ""
+      )
+    ).toBe("");
+  });
 });

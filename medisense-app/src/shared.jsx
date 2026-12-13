@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, useContext, createContext } from "react";
 import { motion, AnimatePresence, useReducedMotion, animate as fmAnimate } from "framer-motion";
-import { Check, X, AlertTriangle, Clock, CalendarClock, Sun, Moon, Eye, EyeOff } from "lucide-react";
+import { Check, X, AlertTriangle, Info, Clock, CalendarClock, Sun, Moon, Eye, EyeOff } from "lucide-react";
 
 /* =========================================================================
    MediSense shared layer
@@ -258,41 +258,196 @@ export function IconThemeToggle({ className = "" }) {
 
 /* ------------------------------ toast notifications ------------------------------ */
 
+export const TOAST_DURATIONS = {
+  success: 2500,
+  info: 3000,
+  warning: 3500,
+  error: 4500,
+};
+
 let toastListeners = [];
-export function toast(message, type = "success") {
-  const t = { id: uid(), message, type };
-  toastListeners.forEach((fn) => fn(t));
+let toastControl = { dismissAll: null };
+
+export function toast(message, typeOrOptions = "success", maybeOptions = {}) {
+  const cleanMsg = String(message || "").trim();
+  if (!cleanMsg) return null;
+  const opts =
+    typeof typeOrOptions === "object" && typeOrOptions !== null
+      ? typeOrOptions
+      : { type: typeOrOptions, ...(maybeOptions || {}) };
+  const type = ["success", "info", "warning", "error"].includes(opts.type) ? opts.type : "info";
+  const persistent = Boolean(opts.persistent);
+  const duration = persistent ? null : Number(opts.duration || TOAST_DURATIONS[type] || 3000);
+  const payload = {
+    id: uid(),
+    message: cleanMsg,
+    type,
+    duration,
+    persistent,
+    groupKey: opts.groupKey || null,
+    count: 1,
+  };
+  toastListeners.forEach((fn) => fn(payload));
+  return payload.id;
 }
-function useToastFeed() {
+
+export function clearToasts() {
+  toastControl.dismissAll?.();
+}
+
+export function reduceToastQueue(prev, incoming, { onCancelTimer, onScheduleTimer } = {}) {
+  // 1. Replace any existing toast sharing the same groupKey (consolidates rapid connected/disconnected states)
+  if (incoming.groupKey) {
+    const existingGroup = prev.find((x) => x.groupKey === incoming.groupKey);
+    if (existingGroup) onCancelTimer?.(existingGroup.id);
+    const filtered = prev.filter((x) => x.groupKey !== incoming.groupKey);
+    onScheduleTimer?.(incoming.id, incoming.duration);
+    return [...filtered.slice(-2), incoming];
+  }
+
+  // 2. Suppress exact active duplicates (refresh timer and increment count cleanly)
+  const dupIdx = prev.findIndex((x) => x.message === incoming.message && x.type === incoming.type);
+  if (dupIdx >= 0) {
+    const dup = prev[dupIdx];
+    onScheduleTimer?.(dup.id, incoming.duration);
+    const next = [...prev];
+    next[dupIdx] = { ...dup, count: (dup.count || 1) + 1 };
+    return next;
+  }
+
+  // 3. Cap stack at 3 simultaneous compact cards (evict oldest non-persistent if needed)
+  let base = prev;
+  if (base.length >= 3) {
+    const evictIdx = base.findIndex((x) => !x.persistent);
+    const idxToDrop = evictIdx >= 0 ? evictIdx : 0;
+    onCancelTimer?.(base[idxToDrop].id);
+    base = base.filter((_, idx) => idx !== idxToDrop);
+  }
+  onScheduleTimer?.(incoming.id, incoming.duration);
+  return [...base, incoming];
+}
+
+export function useToastFeed() {
   const [toasts, setToasts] = useState([]);
-  useEffect(() => {
-    const listener = (t) => {
-      setToasts((prev) => [...prev, t]);
-      setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== t.id)), 4000);
-    };
-    toastListeners.push(listener);
-    return () => { toastListeners = toastListeners.filter((l) => l !== listener); };
+  const timersRef = useRef(new Map());
+
+  const clearTimer = useCallback((id) => {
+    const tId = timersRef.current.get(id);
+    if (tId) {
+      clearTimeout(tId);
+      timersRef.current.delete(id);
+    }
   }, []);
-  return toasts;
+
+  const dismiss = useCallback((id) => {
+    clearTimer(id);
+    setToasts((prev) => prev.filter((x) => x.id !== id));
+  }, [clearTimer]);
+
+  const scheduleDismiss = useCallback((id, duration) => {
+    clearTimer(id);
+    if (!duration || duration <= 0) return;
+    const tId = setTimeout(() => {
+      timersRef.current.delete(id);
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    }, duration);
+    timersRef.current.set(id, tId);
+  }, [clearTimer]);
+
+  useEffect(() => {
+    toastControl.dismissAll = () => {
+      for (const tId of timersRef.current.values()) clearTimeout(tId);
+      timersRef.current.clear();
+      setToasts([]);
+    };
+
+    const listener = (incoming) => {
+      setToasts((prev) =>
+        reduceToastQueue(prev, incoming, {
+          onCancelTimer: clearTimer,
+          onScheduleTimer: scheduleDismiss,
+        })
+      );
+    };
+
+    toastListeners.push(listener);
+    return () => {
+      toastListeners = toastListeners.filter((l) => l !== listener);
+      for (const tId of timersRef.current.values()) clearTimeout(tId);
+      timersRef.current.clear();
+    };
+  }, [clearTimer, scheduleDismiss]);
+
+  return { toasts, dismiss };
 }
+
 export function ToastHost() {
-  const toasts = useToastFeed();
+  const { toasts, dismiss } = useToastFeed();
   const shouldReduceMotion = useReducedMotion();
+
+  const metaFor = (type) => {
+    if (type === "error") return { icon: AlertTriangle, tint: COLORS.dangerSoft, fg: COLORS.coral };
+    if (type === "warning") return { icon: AlertTriangle, tint: COLORS.warningSoft, fg: COLORS.amber };
+    if (type === "info") return { icon: Info, tint: COLORS.mint, fg: COLORS.primary };
+    return { icon: Check, tint: COLORS.successSoft, fg: COLORS.success };
+  };
+
   return (
-    <div aria-live="polite" className="fixed top-3 right-3 sm:top-4 sm:right-4 z-[100] flex flex-col gap-2 max-w-[calc(100vw-24px)] w-[320px] pointer-events-none">
-      <AnimatePresence>
-        {toasts.map((t) => (
-          <motion.div key={t.id} role="status"
-            initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -16, scale: 0.95 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95, transition: FADE }}
-            transition={SPRING_UI}
-            className="px-4 py-3 rounded-[16px] text-[13.5px] font-medium flex items-center gap-2 pointer-events-auto"
-            style={{ background: "rgba(15, 20, 25, 0.90)", backdropFilter: "blur(20px) saturate(180%)", color: "white", boxShadow: "0 2px 6px rgba(0,0,0,0.12), 0 8px 24px rgba(0,0,0,0.16)" }}>
-            {t.type === "warning" ? <AlertTriangle size={15} className="flex-shrink-0" color={COLORS.amber} /> : t.type === "error" ? <X size={15} className="flex-shrink-0" color={COLORS.coral} /> : <Check size={15} className="flex-shrink-0" color={COLORS.success} />}
-            {t.message}
-          </motion.div>
-        ))}
+    <div
+      aria-live="polite"
+      aria-relevant="additions text"
+      className="fixed top-[62px] sm:top-4 right-3 sm:right-4 z-[100] flex flex-col gap-2 w-[min(344px,calc(100vw-24px))] pointer-events-none"
+    >
+      <AnimatePresence initial={false}>
+        {toasts.map((t) => {
+          const m = metaFor(t.type);
+          const Icon = m.icon;
+          return (
+            <motion.div
+              key={t.id}
+              layout
+              role={t.type === "error" ? "alert" : "status"}
+              aria-live={t.type === "error" ? "assertive" : "polite"}
+              initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -10, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: -6, scale: 0.97, transition: { duration: 0.14 } }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="pointer-events-auto flex items-center gap-2.5 pl-3 pr-2 py-2.5 rounded-[14px] border text-[13px] leading-snug"
+              style={{
+                background: COLORS.card,
+                borderColor: COLORS.hair,
+                color: COLORS.ink,
+                boxShadow: "0 4px 16px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05)",
+                borderLeft: `3px solid ${m.fg}`,
+              }}
+            >
+              <span
+                className="w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0"
+                style={{ background: m.tint }}
+                aria-hidden="true"
+              >
+                <Icon size={13} strokeWidth={2.4} color={m.fg} />
+              </span>
+              <span className="flex-1 min-w-0 font-medium break-words">
+                {t.message}
+                {t.count > 1 && (
+                  <span className="ml-1.5 text-[11px] px-1.5 py-0.5 rounded-full font-semibold" style={{ background: COLORS.surface2, color: COLORS.inkSoft }}>
+                    ×{t.count}
+                  </span>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={() => dismiss(t.id)}
+                aria-label="Dismiss notification"
+                className="p-1.5 rounded-[8px] flex-shrink-0 hover:bg-black/5 transition-colors focus:outline-none focus:ring-2"
+                style={{ color: COLORS.inkFaint, "--tw-ring-color": COLORS.primary }}
+              >
+                <X size={13} />
+              </button>
+            </motion.div>
+          );
+        })}
       </AnimatePresence>
     </div>
   );
@@ -538,14 +693,14 @@ export function IconBadge({ icon: Icon, tint, fg, size = 38 }) {
 
 export function PinnedCardHeader({ icon: Icon, label, tint, fg, meta }) {
   return (
-    <div className="flex items-center justify-between mb-3">
-      <div className="flex items-center gap-2">
+    <div className="flex items-center justify-between gap-3 mb-3 flex-1 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
         <div className="w-6 h-6 rounded-full flex items-center justify-center flex-shrink-0" style={{ background: tint }}>
           <Icon size={13} color={fg} strokeWidth={2.5} />
         </div>
-        <span className="text-[14px] font-semibold" style={{ color: fg }}>{label}</span>
+        <span className="text-[14px] font-semibold truncate" style={{ color: fg }}>{label}</span>
       </div>
-      {meta && <span className="text-[12.5px]" style={{ color: COLORS.inkFaint }}>{meta}</span>}
+      {meta && <span className="text-[12.5px] flex-shrink-0 whitespace-nowrap" style={{ color: COLORS.inkFaint }}>{meta}</span>}
     </div>
   );
 }

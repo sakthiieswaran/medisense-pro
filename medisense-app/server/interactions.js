@@ -1,42 +1,96 @@
 /**
  * Server-side drug interaction & allergy verification service.
- * Uses the shared curated FDA-grounded interaction rules and optionally queries
- * the official public OpenFDA Drug Label API when local lookup has no match.
+ * Uses the shared curated FDA-grounded interaction reference subset and queries
+ * the official public openFDA Drug Label API when no local rule exists.
+ * Never fabricates interaction records or portrays the offline subset as exhaustive.
  */
 import {
   checkInteraction as checkCuratedInteraction,
   checkAllergyAlerts,
   normalizeDrugName,
+  areSameSubstance,
+  INTERACTION_REFERENCE_META,
 } from "../src/data/interactions.js";
+
+function formatOpenFdaEffectiveDate(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  if (digits.length === 8) {
+    return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  }
+  return raw || null;
+}
+
+async function fetchOpenFdaLabel(primary, partner, signal) {
+  const safePrimary = String(primary || "").replace(/"/g, "").trim();
+  const safePartner = String(partner || "").replace(/"/g, "").trim();
+  const search = encodeURIComponent(
+    `openfda.generic_name:"${safePrimary}" AND (drug_interactions:"${safePartner}" OR contraindications:"${safePartner}" OR boxed_warning:"${safePartner}")`
+  );
+  const url = `https://api.fda.gov/drug/label.json?search=${search}&limit=1`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) {
+    return { status: res.status === 404 ? "not_found" : "unavailable", label: null };
+  }
+  const body = await res.json();
+  return { status: "ok", label: body?.results?.[0] || null };
+}
 
 async function lookupOpenFdaPair(drugA, drugB) {
   const a = normalizeDrugName(drugA);
   const b = normalizeDrugName(drugB);
-  if (!a || !b) return null;
+  if (!a || !b || a === b) return { result: null, status: "invalid" };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const query = encodeURIComponent(`openfda.generic_name:"${a}"+AND+drug_interactions:"${b}"`);
-    const url = `https://api.fda.gov/drug/label.json?search=${query}&limit=1`;
-    const res = await fetch(url, { signal: controller.signal });
-    if (!res.ok) return { result: null, status: "unavailable" };
-    const body = await res.json();
-    const label = body?.results?.[0];
-    const section = Array.isArray(label?.drug_interactions) ? label.drug_interactions[0] : null;
-    if (!section) return { result: null, status: "not_found" };
+    let partner = b;
+    let attempt = await fetchOpenFdaLabel(a, b, controller.signal);
+    if (!attempt.label && attempt.status !== "unavailable") {
+      partner = a;
+      attempt = await fetchOpenFdaLabel(b, a, controller.signal);
+    }
+    if (!attempt.label) {
+      return {
+        result: null,
+        status: attempt.status === "unavailable" ? "unavailable" : "not_found",
+      };
+    }
 
-    // Extract the sentence mentioning drug B
-    const sentences = String(section).split(/(?<=[.!?])\s+/);
-    const match = sentences.find((s) => s.toLowerCase().includes(b)) || sentences[0] || "";
+    const label = attempt.label;
+    const sections = [
+      { name: "boxed_warning", text: Array.isArray(label?.boxed_warning) ? label.boxed_warning[0] : null },
+      { name: "contraindications", text: Array.isArray(label?.contraindications) ? label.contraindications[0] : null },
+      { name: "drug_interactions", text: Array.isArray(label?.drug_interactions) ? label.drug_interactions[0] : null },
+    ].filter((s) => typeof s.text === "string" && s.text.trim());
+
+    const matchedSection =
+      sections.find((s) => s.text.toLowerCase().includes(partner)) ||
+      sections.find((s) => s.name === "drug_interactions") ||
+      sections[0];
+    if (!matchedSection) return { result: null, status: "not_found" };
+
+    const sentences = matchedSection.text.split(/(?<=[.!?])\s+/);
+    const match = sentences.find((s) => s.toLowerCase().includes(partner)) || sentences[0] || "";
+    const excerpt = match.trim().slice(0, 380);
+    const isHighRisk =
+      matchedSection.name === "contraindications" ||
+      matchedSection.name === "boxed_warning" ||
+      /contraindicat|fatal|life-threatening|avoid concomitant/i.test(excerpt);
+
+    const updated = formatOpenFdaEffectiveDate(label?.effective_time);
     return {
       status: "matched",
+      sourceUpdatedAt: updated,
       result: {
-        level: "Moderate caution",
+        level: isHighRisk ? "High risk" : "Moderate caution",
         category: "FDA Drug Labeling",
-        explanation: match.slice(0, 320),
-        recommendation: "Review full prescribing information and consult your doctor or pharmacist.",
+        explanation: excerpt,
+        labelExcerpt: excerpt,
+        recommendation: isHighRisk
+          ? "Potentially serious FDA labeling warning/contraindication. Do not start or combine without urgent consultation with your doctor or pharmacist."
+          : "Review the official FDA prescribing information and consult your doctor or pharmacist before adjusting therapy.",
         source: "openFDA Drug Labeling API",
+        sourceUpdatedAt: updated,
       },
     };
   } catch {
@@ -49,41 +103,139 @@ async function lookupOpenFdaPair(drugA, drugB) {
 export async function analyzeMedications({
   drugA,
   drugB,
+  selectedDrugs = [],
   medications = [],
   allergies = [],
   legacyAllergyText = "",
   enableOpenFdaLookup,
 }) {
-  let pairResult = null;
   const openFdaEnabled =
     enableOpenFdaLookup !== undefined
       ? Boolean(enableOpenFdaLookup)
       : process.env.ENABLE_OPENFDA_LOOKUP !== "false";
+
+  if (drugA && drugB && areSameSubstance(drugA, drugB)) {
+    const err = new Error("Select two distinct medicines or active ingredients to compare.");
+    err.status = 400;
+    err.code = "SAME_SUBSTANCE";
+    throw err;
+  }
+
+  let pairResult = null;
   let openFdaStatus = openFdaEnabled ? "skipped" : "disabled";
+  let pairVerificationStatus = "not_checked";
+  let sourceUpdatedAt = null;
 
   if (drugA && drugB) {
     pairResult = checkCuratedInteraction(drugA, drugB);
-    if (!pairResult && openFdaEnabled) {
+    if (pairResult) {
+      pairResult = {
+        ...pairResult,
+        sourceUpdatedAt: INTERACTION_REFERENCE_META.lastReviewed,
+      };
+      openFdaStatus = "curated_match";
+      pairVerificationStatus = "verified_curated";
+      sourceUpdatedAt = INTERACTION_REFERENCE_META.lastReviewed;
+    } else if (openFdaEnabled) {
       const lookup = await lookupOpenFdaPair(drugA, drugB);
       openFdaStatus = lookup?.status || "unavailable";
       pairResult = lookup?.result || null;
-    } else if (pairResult) {
-      openFdaStatus = "curated_match";
+      sourceUpdatedAt = lookup?.sourceUpdatedAt || null;
+      pairVerificationStatus =
+        openFdaStatus === "matched"
+          ? "verified_openfda"
+          : openFdaStatus === "unavailable"
+            ? "openfda_unavailable"
+            : "not_listed";
+    } else {
+      pairVerificationStatus = "not_listed";
     }
   }
 
-  const allMedNames = medications.length ? medications : [drugA, drugB].filter(Boolean);
-  const allergyAlerts = checkAllergyAlerts(allMedNames, allergies, legacyAllergyText);
+  // Deduplicated multi-drug regimen analysis across selectedDrugs or full active medications list
+  const rawList = selectedDrugs.length
+    ? selectedDrugs
+    : medications.length
+      ? medications
+      : [drugA, drugB].filter(Boolean);
+
+  const uniqueNames = [];
+  const seenNorm = new Set();
+  for (const item of rawList) {
+    const clean = String(item || "").trim();
+    const norm = normalizeDrugName(clean);
+    if (!clean || !norm || seenNorm.has(norm)) continue;
+    seenNorm.add(norm);
+    uniqueNames.push({ raw: clean, normalized: norm });
+  }
+
+  const allergyAlerts = checkAllergyAlerts(
+    uniqueNames.map((u) => u.raw),
+    allergies,
+    legacyAllergyText
+  );
 
   const pairWarnings = [];
-  for (let i = 0; i < allMedNames.length; i++) {
-    for (let j = i + 1; j < allMedNames.length; j++) {
-      const hit = checkCuratedInteraction(allMedNames[i], allMedNames[j]);
-      if (hit && hit.level !== "Safe") {
-        pairWarnings.push({ a: allMedNames[i], b: allMedNames[j], ...hit });
+  const uncheckedPairs = [];
+  for (let i = 0; i < uniqueNames.length; i++) {
+    for (let j = i + 1; j < uniqueNames.length; j++) {
+      const a = uniqueNames[i];
+      const b = uniqueNames[j];
+      const hit = checkCuratedInteraction(a.raw, b.raw);
+      if (hit) {
+        if (hit.level !== "Safe") {
+          pairWarnings.push({
+            a: a.raw,
+            b: b.raw,
+            ...hit,
+            verificationStatus: "verified_curated",
+            sourceUpdatedAt: INTERACTION_REFERENCE_META.lastReviewed,
+          });
+        }
+      } else if (
+        drugA &&
+        drugB &&
+        ((a.normalized === normalizeDrugName(drugA) && b.normalized === normalizeDrugName(drugB)) ||
+          (a.normalized === normalizeDrugName(drugB) && b.normalized === normalizeDrugName(drugA)))
+      ) {
+        if (pairResult && pairResult.level !== "Safe") {
+          pairWarnings.push({
+            a: a.raw,
+            b: b.raw,
+            ...pairResult,
+            verificationStatus: pairVerificationStatus,
+          });
+        } else if (!pairResult) {
+          uncheckedPairs.push({ a: a.raw, b: b.raw, status: pairVerificationStatus });
+        }
+      } else if (selectedDrugs.length > 2 && openFdaEnabled && uncheckedPairs.length < 4) {
+        // Live openFDA check for additional pairs in a custom 3+ substance regimen sweep (capped safely)
+        const lookup = await lookupOpenFdaPair(a.raw, b.raw);
+        if (lookup?.result) {
+          pairWarnings.push({
+            a: a.raw,
+            b: b.raw,
+            ...lookup.result,
+            verificationStatus: "verified_openfda",
+          });
+        } else {
+          uncheckedPairs.push({ a: a.raw, b: b.raw, status: lookup?.status || "not_found" });
+        }
+      } else {
+        uncheckedPairs.push({ a: a.raw, b: b.raw, status: "not_listed" });
       }
     }
   }
 
-  return { pairResult, allergyAlerts, pairWarnings, openFdaStatus };
+  return {
+    pairResult,
+    pairVerificationStatus,
+    sourceUpdatedAt,
+    allergyAlerts,
+    pairWarnings,
+    uncheckedPairs,
+    openFdaStatus,
+    substancesChecked: uniqueNames,
+    curatedMeta: INTERACTION_REFERENCE_META,
+  };
 }

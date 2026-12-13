@@ -371,6 +371,27 @@ const MIGRATIONS = [
       }
     },
   },
+  {
+    version: 5,
+    name: "mental_wellbeing_entries",
+    sql: `
+      CREATE TABLE IF NOT EXISTS mental_wellbeing_entries (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        entry_date TEXT NOT NULL,
+        entry_time TEXT,
+        mood TEXT CHECK (mood IS NULL OR mood IN ('Very good', 'Good', 'Neutral', 'Low', 'Very low')),
+        stress_level INTEGER,
+        mindful_minutes INTEGER NOT NULL DEFAULT 0,
+        journal TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_wellbeing_user_date ON mental_wellbeing_entries(user_id, entry_date DESC);
+    `,
+  },
 ];
 
 function applyMigrations(db) {
@@ -709,6 +730,43 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
         String(n.date || ""),
         n.read ? 1 : 0
       );
+    }
+
+    // Synchronize mental wellbeing mood & journal entries cleanly (private to owner)
+    if (Array.isArray(primaryPatient.mentalWellbeing)) {
+      db.prepare("DELETE FROM mental_wellbeing_entries WHERE user_id = ?").run(userId);
+      const insWb = db.prepare(`
+        INSERT INTO mental_wellbeing_entries
+          (id, user_id, entry_date, entry_time, mood, stress_level, mindful_minutes, journal, tags_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          entry_date=excluded.entry_date, entry_time=excluded.entry_time, mood=excluded.mood,
+          stress_level=excluded.stress_level, mindful_minutes=excluded.mindful_minutes,
+          journal=excluded.journal, tags_json=excluded.tags_json, updated_at=excluded.updated_at
+      `);
+      const validMoods = new Set(["Very good", "Good", "Neutral", "Low", "Very low"]);
+      for (const wb of primaryPatient.mentalWellbeing.slice(-500)) {
+        const entryId = String(wb.id || crypto.randomUUID());
+        const scopedId = entryId.startsWith(`${userId}:`) ? entryId : `${userId}:${entryId}`;
+        const moodVal = validMoods.has(wb.mood) ? wb.mood : null;
+        const entryDate = String(wb.date || now.slice(0, 10)).slice(0, 10);
+        const entryTime = wb.time ? String(wb.time).slice(0, 8) : null;
+        const stress = wb.stressLevel != null && wb.stressLevel !== "" ? Number(wb.stressLevel) : null;
+        const mindful = Number.isFinite(Number(wb.mindfulMinutes)) ? Math.max(0, Math.round(Number(wb.mindfulMinutes))) : 0;
+        insWb.run(
+          scopedId,
+          userId,
+          entryDate,
+          entryTime,
+          moodVal,
+          Number.isFinite(stress) ? stress : null,
+          mindful,
+          String(wb.journal || "").slice(0, 4000),
+          JSON.stringify(Array.isArray(wb.tags) ? wb.tags.slice(0, 10) : []),
+          String(wb.createdAt || now),
+          String(wb.updatedAt || now)
+        );
+      }
     }
 
     // Synchronize health shares granting doctor access

@@ -38,6 +38,7 @@ import { createMailer } from "./mailer.js";
 import { seedDevDemoAccounts } from "./demoSeed.js";
 import { registerAIRoutes } from "./aiProxy.js";
 import { analyzeMedications } from "./interactions.js";
+import { createOnlineBackup } from "./backupUtils.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, ".env") });
@@ -256,9 +257,10 @@ export function createApp(options = {}) {
   const config = validateConfig(options.env || process.env, options);
   const { nodeEnv, jwtSecret, jwtExpiry, allowedOrigins } = config;
 
-  const dbPath = options.dbPath || path.join(__dirname, "data", "medisense.sqlite");
-  const dataDir = dbPath === ":memory:" ? path.join(__dirname, "data") : path.dirname(dbPath);
-  const uploadsDir = options.uploadsDir || path.join(__dirname, "uploads");
+  const dbPath = options.dbPath || config.storage.dbPath;
+  const dataDir = dbPath === ":memory:" ? config.storage.dataDir : path.dirname(dbPath);
+  const uploadsDir = options.uploadsDir || config.storage.uploadsDir;
+  const backupDir = options.backupDir || config.storage.backupDir;
   fs.mkdirSync(uploadsDir, { recursive: true });
 
   const db = initDatabase(dbPath);
@@ -266,6 +268,39 @@ export function createApp(options = {}) {
 
   if (config.enableDemoAccounts) {
     seedDevDemoAccounts(db, uploadsDir);
+  }
+
+  const backupState = {
+    enabled: Boolean(config.storage.backupEnabled && dbPath !== ":memory:"),
+    lastBackupAt: null,
+    lastBackupBytes: null,
+    lastBackupError: null,
+  };
+
+  let backupTimer = null;
+  const runScheduledBackup = async () => {
+    if (!backupState.enabled) return;
+    try {
+      const snap = await createOnlineBackup({
+        db,
+        outDir: backupDir,
+        retentionCount: config.storage.backupRetentionCount,
+      });
+      backupState.lastBackupAt = snap.createdAt;
+      backupState.lastBackupBytes = snap.bytes;
+      backupState.lastBackupError = null;
+    } catch (err) {
+      backupState.lastBackupError = err?.message || "Backup failed";
+      console.warn("[medisense-backup] Scheduled backup warning:", backupState.lastBackupError);
+    }
+  };
+
+  if (backupState.enabled && nodeEnv !== "test") {
+    const intervalMs = Math.max(60_000, config.storage.backupIntervalHours * 3600 * 1000);
+    backupTimer = setInterval(runScheduledBackup, intervalMs);
+    backupTimer.unref?.();
+    const bootTimer = setTimeout(runScheduledBackup, 15_000);
+    bootTimer.unref?.();
   }
 
   const vapid = loadOrCreateVapidKeys(dataDir, config);
@@ -279,6 +314,7 @@ export function createApp(options = {}) {
 
   const app = express();
   app.disable("x-powered-by");
+  app.set("query parser", "simple");
   app.set("trust proxy", 1);
 
   app.use(
@@ -460,14 +496,43 @@ export function createApp(options = {}) {
 
   /* -------------------------------- health -------------------------------- */
 
+  const startedAtMs = Date.now();
+
   app.get("/api/health", (req, res) => {
-    res.json({
-      ok: true,
+    const envSource = options.env || process.env;
+    const dpoEmail = String(envSource.DPO_EMAIL ?? process.env.DPO_EMAIL ?? "").trim() || null;
+    const dpoName = String(envSource.DPO_NAME ?? process.env.DPO_NAME ?? "").trim() || null;
+
+    let dbHealthy = false;
+    let schemaVersion = 0;
+    try {
+      db.prepare("SELECT 1 AS ok").get();
+      const row = db.prepare("SELECT MAX(version) AS v FROM schema_migrations").get();
+      schemaVersion = Number(row?.v || 0);
+      dbHealthy = schemaVersion > 0;
+    } catch {
+      dbHealthy = false;
+    }
+
+    const payload = {
+      ok: dbHealthy,
       service: "medisense-server",
+      dbHealthy,
+      schemaVersion,
+      uptimeSec: Math.round((Date.now() - startedAtMs) / 1000),
       ...publicHealthConfig(config),
       pushConfigured: Boolean(vapid?.publicKey),
+      dpoConfigured: Boolean(dpoEmail),
+      dpoContact: dpoEmail ? { name: dpoName || "Data Protection Grievance Officer", email: dpoEmail } : null,
+      backup: {
+        enabled: backupState.enabled,
+        lastBackupAt: backupState.lastBackupAt,
+        healthy: !backupState.lastBackupError,
+      },
       time: new Date().toISOString(),
-    });
+    };
+
+    return res.status(dbHealthy ? 200 : 503).json(payload);
   });
 
   /* --------------------------------- auth --------------------------------- */
@@ -969,10 +1034,10 @@ export function createApp(options = {}) {
     validateRequest,
     (req, res) => {
       const row = db
-        .prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = ?")
+        .prepare("SELECT value, updated_at FROM user_kv_store WHERE user_id = ? AND key = ?")
         .get(req.user.id, req.params.key);
       if (!row) return res.status(404).json({ error: `Key not found: ${req.params.key}` });
-      res.json({ key: req.params.key, value: row.value, shared: false });
+      res.json({ key: req.params.key, value: row.value, updatedAt: row.updated_at, shared: false });
     }
   );
 
@@ -982,13 +1047,33 @@ export function createApp(options = {}) {
     [
       param("key").matches(/^[a-zA-Z0-9_.-]{1,64}$/).withMessage("Invalid storage key."),
       body("value").isString().withMessage("`value` must be a string (JSON stringified)."),
+      body("baseUpdatedAt").optional({ nullable: true }).isString(),
+      body("forceOverwrite").optional().isBoolean(),
     ],
     validateRequest,
     (req, res) => {
-      const { value } = req.body;
+      const { value, baseUpdatedAt, forceOverwrite = false } = req.body;
       if (Buffer.byteLength(value, "utf8") > 5 * 1024 * 1024) {
         return res.status(413).json({ error: "Value exceeds 5MB limit." });
       }
+      const existing = db
+        .prepare("SELECT value, updated_at FROM user_kv_store WHERE user_id = ? AND key = ?")
+        .get(req.user.id, req.params.key);
+
+      if (
+        existing &&
+        baseUpdatedAt &&
+        !forceOverwrite &&
+        String(existing.updated_at) > String(baseUpdatedAt)
+      ) {
+        return res.status(409).json({
+          error: "Newer health data was saved on another device. Choose how to resolve the sync conflict.",
+          code: "SYNC_CONFLICT",
+          serverUpdatedAt: existing.updated_at,
+          serverValue: existing.value,
+        });
+      }
+
       const now = new Date().toISOString();
       db.prepare(`
         INSERT INTO user_kv_store (user_id, key, value, updated_at)
@@ -999,7 +1084,7 @@ export function createApp(options = {}) {
       if (req.params.key === "medisense_state_v2") {
         syncStateToRelationalTables(db, req.user.id, value);
       }
-      res.json({ key: req.params.key, value, shared: false });
+      res.json({ key: req.params.key, value, updatedAt: now, syncedAt: now, shared: false });
     }
   );
 
@@ -1025,7 +1110,15 @@ export function createApp(options = {}) {
       .prepare("SELECT id, action, resource_type, resource_id, created_at FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 50")
       .all(req.user.id)
       .map(toPlain);
-    res.json({ consents, auditLogs });
+    const envSource = options.env || process.env;
+    const dpoEmail = String(envSource.DPO_EMAIL ?? process.env.DPO_EMAIL ?? "").trim() || null;
+    const dpoName = String(envSource.DPO_NAME ?? process.env.DPO_NAME ?? "").trim() || null;
+    res.json({
+      consents,
+      auditLogs,
+      dpoConfigured: Boolean(dpoEmail),
+      dpoContact: dpoEmail ? { name: dpoName || "Data Protection Grievance Officer", email: dpoEmail } : null,
+    });
   });
 
   app.post(
@@ -2588,6 +2681,227 @@ export function createApp(options = {}) {
     res.json({ ok: true, status: "cancelled" });
   });
 
+  /* ------------------------- private mental wellbeing API ---------------------- */
+
+  function mapWellbeingRow(row) {
+    if (!row) return null;
+    let tags = [];
+    try { tags = JSON.parse(row.tags_json || "[]"); } catch {}
+    return {
+      id: row.id.includes(":") ? row.id.split(":").slice(1).join(":") : row.id,
+      date: row.entry_date,
+      time: row.entry_time || null,
+      mood: row.mood || null,
+      stressLevel: row.stress_level != null ? Number(row.stress_level) : null,
+      mindfulMinutes: Number(row.mindful_minutes || 0),
+      journal: row.journal || "",
+      tags,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  function syncWellbeingArrayToKv(userId) {
+    const rows = db
+      .prepare("SELECT * FROM mental_wellbeing_entries WHERE user_id = ? ORDER BY entry_date ASC, created_at ASC")
+      .all(userId)
+      .map((r) => mapWellbeingRow(toPlain(r)));
+    let kvUpdatedAt = null;
+    const kv = db.prepare("SELECT value, updated_at FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'").get(userId);
+    if (kv?.value) {
+      kvUpdatedAt = kv.updated_at || null;
+      try {
+        const parsed = JSON.parse(kv.value);
+        if (parsed?.patients?.[0]) {
+          parsed.patients[0].mentalWellbeing = rows;
+          kvUpdatedAt = new Date().toISOString();
+          db.prepare("UPDATE user_kv_store SET value = ?, updated_at = ? WHERE user_id = ? AND key = 'medisense_state_v2'").run(
+            JSON.stringify(parsed),
+            kvUpdatedAt,
+            userId
+          );
+        }
+      } catch {}
+    }
+    return { rows, kvUpdatedAt };
+  }
+
+  function resolveWellbeingRowForUser(userId, rawId) {
+    const clean = String(rawId || "").trim();
+    if (!clean) return null;
+    const candidateScoped = clean.startsWith(`${userId}:`) ? clean : `${userId}:${clean}`;
+    return toPlain(
+      db.prepare("SELECT * FROM mental_wellbeing_entries WHERE user_id = ? AND (id = ? OR id = ?)").get(userId, clean, candidateScoped)
+    );
+  }
+
+  app.get("/api/wellbeing", requireAuth, (req, res) => {
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const moodFilter = String(req.query.mood || "").trim();
+    const fromDate = String(req.query.from || "").trim();
+    const toDate = String(req.query.to || "").trim();
+
+    let sql = "SELECT * FROM mental_wellbeing_entries WHERE user_id = ?";
+    const args = [req.user.id];
+    if (moodFilter) {
+      sql += " AND mood = ?";
+      args.push(moodFilter);
+    }
+    if (fromDate) {
+      sql += " AND entry_date >= ?";
+      args.push(fromDate);
+    }
+    if (toDate) {
+      sql += " AND entry_date <= ?";
+      args.push(toDate);
+    }
+    sql += " ORDER BY entry_date DESC, created_at DESC";
+
+    let entries = db.prepare(sql).all(...args).map((r) => mapWellbeingRow(toPlain(r)));
+    if (q) {
+      entries = entries.filter(
+        (e) =>
+          (e.journal || "").toLowerCase().includes(q) ||
+          (e.mood || "").toLowerCase().includes(q) ||
+          (e.date || "").includes(q)
+      );
+    }
+
+    const moodCounts = { "Very good": 0, Good: 0, Neutral: 0, Low: 0, "Very low": 0 };
+    for (const e of entries) {
+      if (e.mood && moodCounts[e.mood] !== undefined) moodCounts[e.mood] += 1;
+    }
+
+    res.json({
+      entries,
+      summary: {
+        totalEntries: entries.length,
+        moodDistribution: moodCounts,
+      },
+    });
+  });
+
+  app.post(
+    "/api/wellbeing",
+    requireAuth,
+    [
+      body("date").optional().isISO8601().withMessage("Valid date (YYYY-MM-DD) is required."),
+      body("time").optional({ nullable: true }).isString().isLength({ max: 16 }),
+      body("mood").optional({ nullable: true }).isIn(["Very good", "Good", "Neutral", "Low", "Very low"]),
+      body("journal").optional({ nullable: true }).isString().isLength({ max: 4000 }),
+      body("stressLevel").optional({ nullable: true }).isInt({ min: 1, max: 5 }),
+      body("mindfulMinutes").optional({ nullable: true }).isInt({ min: 0, max: 1440 }),
+      body("replaceDailyMood").optional().isBoolean(),
+    ],
+    validateRequest,
+    (req, res) => {
+      const now = new Date();
+      const entryDate = String(req.body.date || now.toISOString().slice(0, 10)).slice(0, 10);
+      const entryTime =
+        req.body.time ||
+        `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+      const mood = req.body.mood || null;
+      const journal = String(req.body.journal || "").trim();
+      const stressLevel = req.body.stressLevel != null ? Number(req.body.stressLevel) : null;
+      const mindfulMinutes = req.body.mindfulMinutes != null ? Number(req.body.mindfulMinutes) : 0;
+      const replaceDailyMood = Boolean(req.body.replaceDailyMood);
+
+      if (!mood && !journal && !mindfulMinutes) {
+        return res.status(400).json({ error: "Please select a mood or enter a journal note." });
+      }
+
+      const nowIso = now.toISOString();
+      if (mood && !journal) {
+        const existingMood = toPlain(
+          db
+            .prepare("SELECT * FROM mental_wellbeing_entries WHERE user_id = ? AND entry_date = ? AND mood IS NOT NULL LIMIT 1")
+            .get(req.user.id, entryDate)
+        );
+        if (existingMood) {
+          if (!replaceDailyMood) {
+            return res.status(409).json({
+              error: `A mood check-in (${existingMood.mood}) is already recorded for ${entryDate}. Update today's mood instead.`,
+              code: "DAILY_MOOD_EXISTS",
+              entry: mapWellbeingRow(existingMood),
+            });
+          }
+          db.prepare(
+            "UPDATE mental_wellbeing_entries SET mood = ?, entry_time = ?, stress_level = COALESCE(?, stress_level), updated_at = ? WHERE id = ? AND user_id = ?"
+          ).run(mood, entryTime, stressLevel, nowIso, existingMood.id, req.user.id);
+          const updatedRow = toPlain(db.prepare("SELECT * FROM mental_wellbeing_entries WHERE id = ?").get(existingMood.id));
+          const { kvUpdatedAt } = syncWellbeingArrayToKv(req.user.id);
+          return res.status(200).json({ entry: mapWellbeingRow(updatedRow), updated: true, kvUpdatedAt });
+        }
+      }
+
+      const rawId = crypto.randomUUID().slice(0, 12);
+      const scopedId = `${req.user.id}:${rawId}`;
+      db.prepare(`
+        INSERT INTO mental_wellbeing_entries
+          (id, user_id, entry_date, entry_time, mood, stress_level, mindful_minutes, journal, tags_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        scopedId,
+        req.user.id,
+        entryDate,
+        entryTime,
+        mood,
+        stressLevel,
+        mindfulMinutes,
+        journal,
+        JSON.stringify(Array.isArray(req.body.tags) ? req.body.tags.slice(0, 10) : []),
+        nowIso,
+        nowIso
+      );
+      const createdRow = toPlain(db.prepare("SELECT * FROM mental_wellbeing_entries WHERE id = ?").get(scopedId));
+      const { kvUpdatedAt } = syncWellbeingArrayToKv(req.user.id);
+      return res.status(201).json({ entry: mapWellbeingRow(createdRow), kvUpdatedAt });
+    }
+  );
+
+  app.patch(
+    "/api/wellbeing/:id",
+    requireAuth,
+    [
+      body("mood").optional({ nullable: true }).isIn(["Very good", "Good", "Neutral", "Low", "Very low"]),
+      body("journal").optional({ nullable: true }).isString().isLength({ max: 4000 }),
+      body("stressLevel").optional({ nullable: true }).isInt({ min: 1, max: 5 }),
+      body("mindfulMinutes").optional({ nullable: true }).isInt({ min: 0, max: 1440 }),
+    ],
+    validateRequest,
+    (req, res) => {
+      const existing = resolveWellbeingRowForUser(req.user.id, req.params.id);
+      if (!existing) {
+        return res.status(404).json({ error: "Wellbeing entry not found." });
+      }
+      const nextMood = req.body.mood !== undefined ? req.body.mood : existing.mood;
+      const nextJournal = req.body.journal !== undefined ? String(req.body.journal || "").trim() : existing.journal;
+      const nextStress = req.body.stressLevel !== undefined ? req.body.stressLevel : existing.stress_level;
+      const nextMindful = req.body.mindfulMinutes !== undefined ? Number(req.body.mindfulMinutes || 0) : existing.mindful_minutes;
+      const nowIso = new Date().toISOString();
+
+      db.prepare(`
+        UPDATE mental_wellbeing_entries
+        SET mood = ?, journal = ?, stress_level = ?, mindful_minutes = ?, updated_at = ?
+        WHERE id = ? AND user_id = ?
+      `).run(nextMood, nextJournal, nextStress, nextMindful, nowIso, existing.id, req.user.id);
+
+      const updatedRow = toPlain(db.prepare("SELECT * FROM mental_wellbeing_entries WHERE id = ?").get(existing.id));
+      const { kvUpdatedAt } = syncWellbeingArrayToKv(req.user.id);
+      return res.json({ entry: mapWellbeingRow(updatedRow), kvUpdatedAt });
+    }
+  );
+
+  app.delete("/api/wellbeing/:id", requireAuth, (req, res) => {
+    const existing = resolveWellbeingRowForUser(req.user.id, req.params.id);
+    if (!existing) {
+      return res.status(404).json({ error: "Wellbeing entry not found." });
+    }
+    db.prepare("DELETE FROM mental_wellbeing_entries WHERE id = ? AND user_id = ?").run(existing.id, req.user.id);
+    const { kvUpdatedAt } = syncWellbeingArrayToKv(req.user.id);
+    return res.json({ ok: true, deletedId: req.params.id, kvUpdatedAt });
+  });
+
   /* --------------------------- drug interaction API --------------------------- */
 
   app.post(
@@ -2596,22 +2910,28 @@ export function createApp(options = {}) {
     [
       body("drugA").optional({ nullable: true }).isString().isLength({ max: 120 }),
       body("drugB").optional({ nullable: true }).isString().isLength({ max: 120 }),
+      body("selectedDrugs").optional().isArray({ max: 30 }),
       body("medications").optional().isArray({ max: 60 }),
       body("allergies").optional().isArray({ max: 60 }),
       body("legacyAllergyText").optional({ nullable: true }).isString().isLength({ max: 500 }),
     ],
     validateRequest,
     async (req, res) => {
-      const { drugA, drugB, medications = [], allergies = [], legacyAllergyText = "" } = req.body || {};
-      const report = await analyzeMedications({
-        drugA,
-        drugB,
-        medications: Array.isArray(medications) ? medications.slice(0, 60) : [],
-        allergies: Array.isArray(allergies) ? allergies.slice(0, 60) : [],
-        legacyAllergyText: String(legacyAllergyText || "").slice(0, 500),
-        enableOpenFdaLookup: config.enableOpenFdaLookup,
-      });
-      res.json(report);
+      const { drugA, drugB, selectedDrugs = [], medications = [], allergies = [], legacyAllergyText = "" } = req.body || {};
+      try {
+        const report = await analyzeMedications({
+          drugA,
+          drugB,
+          selectedDrugs: Array.isArray(selectedDrugs) ? selectedDrugs.slice(0, 30) : [],
+          medications: Array.isArray(medications) ? medications.slice(0, 60) : [],
+          allergies: Array.isArray(allergies) ? allergies.slice(0, 60) : [],
+          legacyAllergyText: String(legacyAllergyText || "").slice(0, 500),
+          enableOpenFdaLookup: config.enableOpenFdaLookup,
+        });
+        return res.json(report);
+      } catch (err) {
+        return res.status(err.status || 400).json({ error: err.message, code: err.code || "INTERACTION_VALIDATION_ERROR" });
+      }
     }
   );
 
@@ -2687,7 +3007,7 @@ export function createApp(options = {}) {
 
   /* ------------------------------ AI routes ------------------------------ */
 
-  registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, geminiConfig: config.gemini });
+  registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, geminiConfig: config.gemini, aiClient: options.aiClient });
 
   /* ------------------------------ fallback ------------------------------ */
 
@@ -2717,6 +3037,22 @@ export function createApp(options = {}) {
 
   app.locals.db = db;
   app.locals.config = config;
+  app.locals.backupState = backupState;
+  app.locals.runScheduledBackup = runScheduledBackup;
+  app.locals.shutdown = () => {
+    if (backupTimer) {
+      clearInterval(backupTimer);
+      backupTimer = null;
+    }
+    try {
+      if (dbPath !== ":memory:") {
+        db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      }
+    } catch {}
+    try {
+      db.close();
+    } catch {}
+  };
   return app;
 }
 
@@ -2727,8 +3063,31 @@ const isEntrypoint =
 if (isEntrypoint) {
   const app = createApp();
   const { port, nodeEnv } = app.locals.config;
-  app.listen(port, () => {
+  const server = app.listen(port, () => {
     const label = nodeEnv === "production" ? `port ${port}` : `http://localhost:${port}`;
     console.log(`MediSense server listening on ${label} (${nodeEnv})`);
   });
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 30000;
+
+  let shuttingDown = false;
+  const handleShutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[medisense-server] Received ${signal}; draining HTTP connections and checkpointing SQLite...`);
+    const forceTimer = setTimeout(() => {
+      app.locals.shutdown?.();
+      process.exit(1);
+    }, 10000);
+    forceTimer.unref?.();
+    server.close(() => {
+      clearTimeout(forceTimer);
+      app.locals.shutdown?.();
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+  process.on("SIGINT", () => handleShutdown("SIGINT"));
 }

@@ -646,7 +646,7 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo, sessionNotic
             </div>
           </div>
 
-          {/* Demo accounts section */}
+          {/* Demo accounts section — consolidated single-row access */}
           {ALLOW_DEMO && (
             <div
               className="mt-4 rounded-[16px] p-4"
@@ -656,86 +656,70 @@ export default function LoginPage({ onAuthenticated, onOfflineDemo, sessionNotic
               }}
             >
               <div
-                className="flex items-center gap-1.5 text-[12px] font-semibold mb-3"
+                className="flex items-center justify-between flex-wrap gap-1.5 text-[12px] font-semibold mb-2.5"
                 style={{ color: "var(--color-ink-soft)" }}
               >
-                <ShieldCheck size={12} />
-                Quick access — dev accounts (password: <code className="font-mono text-[11px] px-1 py-0.5 rounded" style={{ background: "var(--color-surface-2)" }}>demo1234</code>)
+                <span className="inline-flex items-center gap-1.5">
+                  <ShieldCheck size={12} /> Demo access
+                </span>
+                <span className="font-normal text-[11px]">
+                  Password: <code className="font-mono px-1.5 py-0.5 rounded" style={{ background: "var(--color-surface-2)" }}>demo1234</code>
+                </span>
               </div>
-              <div className="flex flex-wrap gap-2 mb-3">
-                <button
-                  type="button"
-                  onClick={() => { setRole("patient"); setMode("login"); setEmail("alex@medisense.demo"); setPassword("demo1234"); }}
-                  className="px-3 py-1.5 rounded-[10px] text-[12px] font-medium border hover:opacity-80 transition-opacity"
-                  style={{
-                    background: "transparent",
-                    borderColor: "var(--color-primary)",
-                    color: "var(--color-primary)",
-                  }}
-                >
-                  <User size={11} className="inline mr-1" />
-                  Alex (Patient)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setRole("caregiver"); setMode("login"); setEmail("priya.caregiver@medisense.demo"); setPassword("demo1234"); }}
-                  className="px-3 py-1.5 rounded-[10px] text-[12px] font-medium border hover:opacity-80 transition-opacity"
-                  style={{
-                    background: "transparent",
-                    borderColor: "var(--color-primary)",
-                    color: "var(--color-primary)",
-                  }}
-                >
-                  <HeartHandshake size={11} className="inline mr-1" />
-                  Priya (Caregiver)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setRole("doctor"); setMode("login"); setEmail("dr.chen@medisense.demo"); setPassword("demo1234"); }}
-                  className="px-3 py-1.5 rounded-[10px] text-[12px] font-medium border hover:opacity-80 transition-opacity"
-                  style={{
-                    background: "transparent",
-                    borderColor: "var(--color-primary)",
-                    color: "var(--color-primary)",
-                  }}
-                >
-                  <Stethoscope size={11} className="inline mr-1" />
-                  Dr. Chen (Doctor)
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {[
+                  { id: "patient", label: "Alex", roleLabel: "Patient", email: "alex@medisense.demo", icon: User },
+                  { id: "caregiver", label: "Priya", roleLabel: "Caregiver", email: "priya.caregiver@medisense.demo", icon: HeartHandshake },
+                  { id: "doctor", label: "Dr. Chen", roleLabel: "Doctor", email: "dr.chen@medisense.demo", icon: Stethoscope },
+                ].map((demo) => {
+                  const Icon = demo.icon;
+                  return (
+                    <button
+                      key={demo.id}
+                      type="button"
+                      onClick={() => {
+                        if (onOfflineDemo && !API_BASE) {
+                          onOfflineDemo(demo.id);
+                          return;
+                        }
+                        setRole(demo.id);
+                        setMode("login");
+                        setEmail(demo.email);
+                        setPassword("demo1234");
+                      }}
+                      className="flex items-center justify-between sm:justify-center gap-1.5 px-3 py-2 rounded-[10px] text-[12px] font-medium border hover:opacity-85 transition-opacity"
+                      style={{
+                        background: "var(--color-surface-2)",
+                        borderColor: "var(--color-hair)",
+                        color: "var(--color-ink)",
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Icon size={12} style={{ color: "var(--color-primary)" }} />
+                        <span>{demo.label}</span>
+                      </span>
+                      <span className="text-[11px]" style={{ color: "var(--color-ink-soft)" }}>
+                        {demo.roleLabel}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
-              {onOfflineDemo && (
-                <div
-                  className="pt-3 border-t flex items-center justify-between gap-2"
-                  style={{ borderColor: "var(--color-hair)" }}
-                >
-                  <span className="text-[11.5px]" style={{ color: "var(--color-ink-soft)" }}>
-                    1-Click Instant Access:
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => onOfflineDemo("patient")}
-                      className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium text-white"
-                      style={{ background: "var(--color-primary)" }}
-                    >
-                      Patient Demo
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOfflineDemo("caregiver")}
-                      className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium border"
-                      style={{ borderColor: "var(--color-hair)", color: "var(--color-ink-soft)" }}
-                    >
-                      Caregiver Demo
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOfflineDemo("doctor")}
-                      className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium border"
-                      style={{ borderColor: "var(--color-hair)", color: "var(--color-ink-soft)" }}
-                    >
-                      Doctor Demo
-                    </button>
+              {onOfflineDemo && API_BASE && (
+                <div className="mt-2.5 pt-2.5 border-t flex items-center justify-between flex-wrap gap-2 text-[11.5px]" style={{ borderColor: "var(--color-hair)", color: "var(--color-ink-soft)" }}>
+                  <span>Preview locally without server sign-in:</span>
+                  <div className="flex items-center gap-3">
+                    {["patient", "caregiver", "doctor"].map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        onClick={() => onOfflineDemo(r)}
+                        className="font-semibold hover:underline capitalize"
+                        style={{ color: "var(--color-primary)" }}
+                      >
+                        {r}
+                      </button>
+                    ))}
                   </div>
                 </div>
               )}

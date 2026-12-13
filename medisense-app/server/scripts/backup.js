@@ -3,66 +3,45 @@
  * ----------------------------
  * Safely creates an online, point-in-time snapshot of the active SQLite database
  * while the server is live and accepting queries, using node:sqlite native backup API.
- * 
+ *
  * Usage:
  *   node scripts/backup.js [output-dir]
  *   npm run backup -- [output-dir]
  */
-import { DatabaseSync, backup } from "node:sqlite";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import { createOnlineBackup } from "../backupUtils.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverDir = path.resolve(__dirname, "..");
 
-// Load server .env if present
 dotenv.config({ path: path.join(serverDir, ".env") });
 
+const baseDataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(serverDir, "data");
 const sourceDbPath = process.env.DB_PATH
   ? path.resolve(process.env.DB_PATH)
-  : path.join(serverDir, "data", "medisense.sqlite");
+  : path.join(baseDataDir, "medisense.sqlite");
 
 const targetArg = process.argv[2];
 const outDir = targetArg
   ? path.resolve(targetArg)
   : process.env.BACKUP_DIR
     ? path.resolve(process.env.BACKUP_DIR)
-    : path.join(serverDir, "backups");
+    : process.env.DATA_DIR
+      ? path.join(baseDataDir, "backups")
+      : path.join(serverDir, "backups");
 
-if (!fs.existsSync(sourceDbPath)) {
-  console.error(`[medisense-backup] Source database not found at ${sourceDbPath}`);
-  process.exit(1);
-}
-
-try {
-  fs.mkdirSync(outDir, { recursive: true });
-} catch (err) {
-  console.error(`[medisense-backup] Failed to create backup directory ${outDir}:`, err.message);
-  process.exit(1);
-}
-
-const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-const destPath = path.join(outDir, `medisense-backup-${stamp}.sqlite`);
+const retentionCount = Number(process.env.BACKUP_RETENTION_COUNT || 14);
 
 console.log(`[medisense-backup] Starting online backup from: ${sourceDbPath}`);
-console.log(`[medisense-backup] Target snapshot destination: ${destPath}`);
 
-let db;
 try {
-  db = new DatabaseSync(sourceDbPath, { open: true, readOnly: true });
-  await backup(db, destPath);
-  const stat = fs.statSync(destPath);
-  console.log(`[medisense-backup] Backup completed successfully (${stat.size} bytes): ${destPath}`);
+  const result = await createOnlineBackup({ dbPath: sourceDbPath, outDir, retentionCount });
+  console.log(
+    `[medisense-backup] Backup completed (${result.bytes} bytes, retained=${result.retainedCount}): ${result.backupPath}`
+  );
 } catch (err) {
   console.error("[medisense-backup] Backup failed:", err.message);
-  if (fs.existsSync(destPath)) {
-    try { fs.unlinkSync(destPath); } catch {}
-  }
   process.exit(1);
-} finally {
-  if (db) {
-    try { db.close(); } catch {}
-  }
 }

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { Resend } from "resend";
+import { applyServerlessCors, getClientIp, consumeSlidingWindow } from "./_shared.js";
 
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_SENDS_PER_TARGET = 5;
@@ -41,51 +42,7 @@ function pruneExpiredMaps(now) {
 }
 
 function consumeRateSlot(map, key, limit, now) {
-  const rec = map.get(key);
-  if (!rec || now > rec.resetAt) {
-    map.set(key, { count: 1, resetAt: now + WINDOW_MS });
-    return { allowed: true, retryAfterSec: 0 };
-  }
-  if (rec.count >= limit) {
-    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)) };
-  }
-  rec.count += 1;
-  return { allowed: true, retryAfterSec: 0 };
-}
-
-function getClientIp(req) {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.trim()) {
-    return fwd.split(",")[0].trim();
-  }
-  return req.socket?.remoteAddress || "unknown";
-}
-
-function isOriginAllowed(req) {
-  const origin = req.headers.origin;
-  if (!origin) return { allowed: true, headerOrigin: null };
-
-  const configured = (process.env.ALLOWED_ORIGINS || "")
-    .split(",")
-    .map((o) => o.trim())
-    .filter(Boolean);
-  if (configured.includes(origin)) {
-    return { allowed: true, headerOrigin: origin };
-  }
-
-  const host = req.headers["x-forwarded-host"] || req.headers.host || "";
-  try {
-    const parsed = new URL(origin);
-    if (host && parsed.host.toLowerCase() === String(host).toLowerCase()) {
-      return { allowed: true, headerOrigin: origin };
-    }
-    if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
-      return { allowed: true, headerOrigin: origin };
-    }
-  } catch {
-    return { allowed: false, headerOrigin: null };
-  }
-  return { allowed: false, headerOrigin: null };
+  return consumeSlidingWindow(map, key, limit, WINDOW_MS, now);
 }
 
 function getHmacSecret(apiKey) {
@@ -105,13 +62,7 @@ function timingSafeHexOrB64Equal(a, b) {
 }
 
 export default async function handler(req, res) {
-  const { allowed: originOk, headerOrigin } = isOriginAllowed(req);
-  res.setHeader("Vary", "Origin");
-  if (headerOrigin) {
-    res.setHeader("Access-Control-Allow-Origin", headerOrigin);
-  }
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  const originOk = applyServerlessCors(req, res, { methods: "POST, OPTIONS", headers: "Content-Type" });
 
   if (!originOk) {
     return res.status(403).json({ error: "Origin not allowed." });
