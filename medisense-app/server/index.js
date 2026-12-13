@@ -32,6 +32,8 @@ import {
   logAudit,
   runTransaction,
   toPlain,
+  RELATIONSHIP_SCOPES,
+  syncRelationshipPermissionsTable,
 } from "./db.js";
 import { validateConfig, publicHealthConfig } from "./config.js";
 import { createMailer } from "./mailer.js";
@@ -379,6 +381,155 @@ export function createApp(options = {}) {
         message: { error: "AI request limit reached (12 per minute). Please wait briefly." },
       });
 
+  const inviteLimiter = disableRateLimit
+    ? (req, res, next) => next()
+    : rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 30,
+        standardHeaders: true,
+        legacyHeaders: false,
+        keyGenerator: (req) => req.user?.id || ipKeyGenerator(req.ip || "127.0.0.1"),
+        message: { error: "Too many invitation actions. Please wait a few minutes.", code: "RATE_LIMIT_EXCEEDED" },
+      });
+
+  const doctorSearchLimiter = disableRateLimit
+    ? (req, res, next) => next()
+    : rateLimit({
+        windowMs: 15 * 60 * 1000,
+        max: 25,
+        standardHeaders: true,
+        legacyHeaders: false,
+        keyGenerator: (req) => req.user?.id || ipKeyGenerator(req.ip || "127.0.0.1"),
+        message: { error: "Too many patient lookups. Please wait before searching again.", code: "RATE_LIMIT_EXCEEDED" },
+      });
+
+  const DEFAULT_DOCTOR_SCOPES = {
+    medications: true,
+    vitals: true,
+    glucose: true,
+    activity: false,
+    sleep: false,
+    nutrition: false,
+    records: true,
+  };
+
+  function normalizeDoctorPermissions(raw, fallback = DEFAULT_DOCTOR_SCOPES) {
+    const out = {};
+    const src = raw && typeof raw === "object" ? raw : {};
+    for (const scope of RELATIONSHIP_SCOPES) {
+      out[scope] = src[scope] !== undefined ? Boolean(src[scope]) : Boolean(fallback?.[scope]);
+    }
+    return out;
+  }
+
+  function getAcceptedDoctorRel(doctorUserId, patientUserId) {
+    return toPlain(
+      db.prepare(`
+        SELECT * FROM doctor_patient_relationships
+        WHERE doctor_user_id = ? AND patient_user_id = ? AND status IN ('accepted', 'active')
+      `).get(doctorUserId, patientUserId)
+    );
+  }
+
+  function recordInvitationAudit({
+    invitationId = null,
+    relationshipId = null,
+    actorUserId,
+    actorRole,
+    eventType,
+    previousStatus = null,
+    newStatus,
+    metadata = null,
+    ip = null,
+  }) {
+    db.prepare(`
+      INSERT INTO invitation_audit_events
+        (id, invitation_id, relationship_id, actor_user_id, actor_role, event_type, previous_status, new_status, metadata_json, ip_address, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      crypto.randomUUID(),
+      invitationId,
+      relationshipId,
+      actorUserId,
+      actorRole,
+      eventType,
+      previousStatus,
+      newStatus,
+      metadata ? JSON.stringify(metadata) : null,
+      ip,
+      new Date().toISOString()
+    );
+  }
+
+  function expireStaleInvitations({ doctorUserId = null, patientUserId = null } = {}) {
+    const now = new Date().toISOString();
+    let where = "status = 'pending' AND expires_at <= ?";
+    const params = [now];
+    if (doctorUserId) {
+      where += " AND doctor_user_id = ?";
+      params.push(doctorUserId);
+    }
+    if (patientUserId) {
+      where += " AND patient_user_id = ?";
+      params.push(patientUserId);
+    }
+    const stale = db.prepare(`SELECT * FROM doctor_invitations WHERE ${where}`).all(...params).map(toPlain);
+    if (!stale.length) return;
+    runTransaction(db, () => {
+      const upd = db.prepare("UPDATE doctor_invitations SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'");
+      for (const inv of stale) {
+        const res = upd.run(now, inv.id);
+        if (res.changes > 0) {
+          recordInvitationAudit({
+            invitationId: inv.id,
+            actorUserId: inv.doctor_user_id,
+            actorRole: "system",
+            eventType: "INVITATION_EXPIRED",
+            previousStatus: "pending",
+            newStatus: "expired",
+            metadata: { expiresAt: inv.expires_at },
+          });
+        }
+      }
+    });
+  }
+
+  function maskEmailAddress(email) {
+    const [local = "", domain = ""] = String(email || "").split("@");
+    if (!local || !domain) return "verified account";
+    const visible = local.length <= 2 ? local[0] || "*" : local.slice(0, 2);
+    return `${visible}***@${domain}`;
+  }
+
+  function signPatientSearchToken({ doctorUserId, patientUserId }) {
+    const payload = Buffer.from(
+      JSON.stringify({
+        sub: "doctor-invite-target",
+        d: doctorUserId,
+        p: patientUserId,
+        exp: Date.now() + 15 * 60 * 1000,
+      })
+    ).toString("base64url");
+    const sig = crypto.createHmac("sha256", jwtSecret).update(payload).digest("base64url");
+    return `${payload}.${sig}`;
+  }
+
+  function verifyPatientSearchToken(token, doctorUserId) {
+    const parts = String(token || "").split(".");
+    if (parts.length !== 2) return null;
+    const [payloadB64, sig] = parts;
+    const expected = crypto.createHmac("sha256", jwtSecret).update(payloadB64).digest("base64url");
+    if (!safeEqual(sig, expected)) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+      if (parsed?.sub !== "doctor-invite-target" || parsed.d !== doctorUserId || !parsed.p) return null;
+      if (Date.now() > Number(parsed.exp || 0)) return null;
+      return String(parsed.p);
+    } catch {
+      return null;
+    }
+  }
+
   const apiLimiter = disableRateLimit
     ? (req, res, next) => next()
     : rateLimit({
@@ -608,10 +759,13 @@ export function createApp(options = {}) {
 
         // Provision doctor profile on doctor registration
         if (role === "doctor") {
+          const specialty = String(req.body.specialty || "General Medicine").trim().slice(0, 120);
+          const clinic = String(req.body.clinic || "MediSense Clinic").trim().slice(0, 160);
+          const credentials = req.body.credentials ? String(req.body.credentials).trim().slice(0, 160) : null;
           db.prepare(`
-            INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-            VALUES (?, ?, ?, 'General Medicine', ?, NULL, 'MediSense Clinic', ?)
-          `).run(crypto.randomUUID(), id, name.trim(), normalizedEmail, now);
+            INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, credentials, verified, created_at)
+            VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 0, ?)
+          `).run(crypto.randomUUID(), id, name.trim(), specialty, normalizedEmail, clinic, credentials, now);
         }
       });
 
@@ -1015,7 +1169,9 @@ export function createApp(options = {}) {
       documents: db.prepare("SELECT id, original_name, mime_type, size_bytes, category, sha256, created_at FROM documents WHERE user_id = ?").all(uid).map(toPlain),
       appointments: db.prepare("SELECT * FROM appointments WHERE user_id = ?").all(uid).map(toPlain),
       caregiverRelationships: db.prepare("SELECT id, caregiver_email, caregiver_name, relationship_role, status, permissions_json, created_at FROM caregiver_relationships WHERE patient_user_id = ?").all(uid).map(toPlain),
-      doctorRelationships: db.prepare("SELECT dpr.id, dpr.doctor_user_id, u.name AS doctor_name, u.email AS doctor_email, dpr.status, dpr.permissions_json, dpr.created_at FROM doctor_patient_relationships dpr LEFT JOIN users u ON u.id = dpr.doctor_user_id WHERE dpr.patient_user_id = ?").all(uid).map(toPlain),
+      doctorRelationships: db.prepare("SELECT dpr.id, dpr.doctor_user_id, dpr.invitation_id, u.name AS doctor_name, u.email AS doctor_email, dpr.status, dpr.permissions_json, dpr.is_demo, dpr.consent_granted_at, dpr.consent_revoked_at, dpr.created_at FROM doctor_patient_relationships dpr LEFT JOIN users u ON u.id = dpr.doctor_user_id WHERE dpr.patient_user_id = ?").all(uid).map(toPlain),
+      doctorInvitations: db.prepare("SELECT di.id, di.doctor_user_id, u.name AS doctor_name, di.status, di.message, di.proposed_permissions_json, di.expires_at, di.is_demo, di.responded_at, di.cancelled_at, di.revoked_at, di.created_at FROM doctor_invitations di LEFT JOIN users u ON u.id = di.doctor_user_id WHERE di.patient_user_id = ?").all(uid).map(toPlain),
+      invitationAuditEvents: db.prepare("SELECT iae.id, iae.invitation_id, iae.relationship_id, iae.actor_role, iae.event_type, iae.previous_status, iae.new_status, iae.created_at FROM invitation_audit_events iae LEFT JOIN doctor_invitations di ON di.id = iae.invitation_id LEFT JOIN doctor_patient_relationships dpr ON dpr.id = iae.relationship_id WHERE di.patient_user_id = ? OR dpr.patient_user_id = ? OR iae.actor_user_id = ? ORDER BY iae.created_at DESC").all(uid, uid, uid).map(toPlain),
       messages: db.prepare("SELECT id, sender, body, sent_date, sent_time, is_read FROM messages WHERE thread_patient_id = ? OR user_id = ? ORDER BY sent_date ASC, sent_time ASC").all(uid, uid).map(toPlain),
       notifications: db.prepare("SELECT * FROM notifications WHERE user_id = ?").all(uid).map(toPlain),
       medicationSchedules: db.prepare("SELECT id, med_id, name, times_json, start_date, end_date, active FROM medications WHERE user_id = ?").all(uid).map(toPlain),
@@ -1293,7 +1449,7 @@ export function createApp(options = {}) {
       const docRel = toPlain(
         db.prepare(`
           SELECT permissions_json FROM doctor_patient_relationships
-          WHERE patient_user_id = ? AND doctor_user_id = ? AND status = 'active'
+          WHERE patient_user_id = ? AND doctor_user_id = ? AND status IN ('accepted', 'active')
         `).get(doc.user_id, req.user.id)
       );
       if (docRel && checkRecordsPerm(docRel.permissions_json)) {
@@ -1595,13 +1751,320 @@ export function createApp(options = {}) {
 
   /* --------------------------- doctor ecosystem API --------------------------- */
 
+  app.get("/api/doctor/patients/search", requireAuth, requireRole("doctor"), doctorSearchLimiter, (req, res) => {
+    const rawQ = String(req.query.q || "").trim();
+    if (rawQ.length < 3) {
+      return res.status(400).json({ error: "Enter an exact verified email address (or patient reference ID) to search." });
+    }
+    const lowerQ = rawQ.toLowerCase();
+    expireStaleInvitations({ doctorUserId: req.user.id });
+
+    let candidate = null;
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lowerQ)) {
+      candidate = toPlain(
+        db.prepare("SELECT id, name, email, role, email_verified FROM users WHERE LOWER(email) = ? AND role = 'patient'").get(lowerQ)
+      );
+    } else if (rawQ.length >= 12) {
+      candidate = toPlain(
+        db.prepare(`
+          SELECT u.id, u.name, u.email, u.role, u.email_verified
+          FROM users u
+          LEFT JOIN patient_profiles pp ON pp.user_id = u.id
+          WHERE u.role = 'patient' AND (u.id = ? OR pp.patient_id = ?)
+          LIMIT 1
+        `).get(rawQ, rawQ)
+      );
+    }
+
+    if (!candidate) {
+      return res.json({ results: [] });
+    }
+
+    const rel = toPlain(
+      db.prepare(`
+        SELECT id, status, consent_granted_at
+        FROM doctor_patient_relationships
+        WHERE doctor_user_id = ? AND patient_user_id = ?
+        ORDER BY updated_at DESC LIMIT 1
+      `).get(req.user.id, candidate.id)
+    );
+    const pendingInv = toPlain(
+      db.prepare(`
+        SELECT id, status, expires_at
+        FROM doctor_invitations
+        WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'pending'
+        ORDER BY created_at DESC LIMIT 1
+      `).get(req.user.id, candidate.id)
+    );
+
+    const isConnectedRel = rel && (rel.status === "accepted" || rel.status === "active");
+    logAudit(db, {
+      userId: req.user.id,
+      action: "DOCTOR_PATIENT_SEARCH",
+      resourceType: "doctor_invitation",
+      ip: req.ip,
+      metadata: { matched: true },
+    });
+
+    return res.json({
+      results: [
+        {
+          patientRef: signPatientSearchToken({ doctorUserId: req.user.id, patientUserId: candidate.id }),
+          displayName: candidate.name,
+          maskedEmail: maskEmailAddress(candidate.email),
+          emailVerified: Boolean(candidate.email_verified),
+          relationshipStatus: isConnectedRel ? "accepted" : rel?.status || "none",
+          pendingInvitationId: pendingInv?.id || null,
+          pendingInvitationExpiresAt: pendingInv?.expires_at || null,
+        },
+      ],
+    });
+  });
+
+  app.get("/api/doctor/invitations", requireAuth, requireRole("doctor"), (req, res) => {
+    expireStaleInvitations({ doctorUserId: req.user.id });
+    const rows = db
+      .prepare(`
+        SELECT di.id, di.doctor_user_id, di.patient_user_id, di.status, di.message,
+               di.proposed_permissions_json, di.expires_at, di.is_demo,
+               di.responded_at, di.cancelled_at, di.revoked_at, di.created_at, di.updated_at,
+               u.name AS patient_name, u.email AS patient_email
+        FROM doctor_invitations di
+        JOIN users u ON u.id = di.patient_user_id
+        WHERE di.doctor_user_id = ?
+        ORDER BY di.created_at DESC
+      `)
+      .all(req.user.id)
+      .map(toPlain);
+
+    const invitations = rows.map((inv) => {
+      let proposedPermissions = { ...DEFAULT_DOCTOR_SCOPES };
+      try { proposedPermissions = normalizeDoctorPermissions(JSON.parse(inv.proposed_permissions_json || "{}")); } catch {}
+      // Declined/revoked/expired invitations hide personal contact email to minimize unnecessary patient exposure
+      const showContactHint = inv.status === "accepted";
+      return {
+        id: inv.id,
+        status: inv.status,
+        patientName: inv.patient_name,
+        patientEmail: showContactHint ? inv.patient_email : maskEmailAddress(inv.patient_email),
+        message: inv.status === "declined" ? null : inv.message,
+        proposedPermissions,
+        expiresAt: inv.expires_at,
+        isDemo: Boolean(inv.is_demo),
+        respondedAt: inv.responded_at,
+        cancelledAt: inv.cancelled_at,
+        revokedAt: inv.revoked_at,
+        createdAt: inv.created_at,
+        updatedAt: inv.updated_at,
+      };
+    });
+    res.json({ invitations });
+  });
+
+  app.post(
+    "/api/doctor/invitations",
+    requireAuth,
+    requireRole("doctor"),
+    inviteLimiter,
+    [
+      body("patientRef").optional({ nullable: true }).isString(),
+      body("patientEmail").optional({ nullable: true }).trim().isEmail().normalizeEmail(),
+      body("message").optional({ nullable: true }).trim().isLength({ max: 500 }),
+      body("expiresInDays").optional().isInt({ min: 1, max: 30 }),
+      body("proposedPermissions").optional().isObject(),
+    ],
+    validateRequest,
+    (req, res) => {
+      const { patientRef, patientEmail, message = "", expiresInDays = 7, proposedPermissions } = req.body || {};
+      let targetPatient = null;
+
+      if (patientRef) {
+        const verifiedPatientId = verifyPatientSearchToken(patientRef, req.user.id);
+        if (!verifiedPatientId) {
+          return res.status(400).json({ error: "Invalid or expired patient search token. Please search for the patient again." });
+        }
+        targetPatient = toPlain(
+          db.prepare("SELECT id, name, email, role FROM users WHERE id = ? AND role = 'patient'").get(verifiedPatientId)
+        );
+      } else if (patientEmail) {
+        targetPatient = toPlain(
+          db.prepare("SELECT id, name, email, role FROM users WHERE LOWER(email) = ? AND role = 'patient'").get(String(patientEmail).toLowerCase())
+        );
+      } else {
+        return res.status(400).json({ error: "Select a searched patient or enter an exact patient email address." });
+      }
+
+      if (!targetPatient) {
+        return res.status(404).json({ error: "No matching patient account found." });
+      }
+      if (targetPatient.id === req.user.id) {
+        return res.status(400).json({ error: "You cannot invite your own account." });
+      }
+
+      expireStaleInvitations({ doctorUserId: req.user.id, patientUserId: targetPatient.id });
+
+      const activeRel = getAcceptedDoctorRel(req.user.id, targetPatient.id);
+      if (activeRel) {
+        return res.status(409).json({ error: "This patient is already connected with your practice.", code: "ALREADY_CONNECTED" });
+      }
+
+      const duplicatePending = toPlain(
+        db.prepare(`
+          SELECT id, expires_at FROM doctor_invitations
+          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'pending'
+          LIMIT 1
+        `).get(req.user.id, targetPatient.id)
+      );
+      if (duplicatePending) {
+        return res.status(409).json({
+          error: "A pending invitation already exists for this patient.",
+          code: "DUPLICATE_PENDING_INVITATION",
+          invitationId: duplicatePending.id,
+          expiresAt: duplicatePending.expires_at,
+        });
+      }
+
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const days = Math.max(1, Math.min(30, Number(expiresInDays) || 7));
+      const expiresAt = new Date(nowMs + days * 24 * 60 * 60 * 1000).toISOString();
+      const invId = crypto.randomUUID();
+      const rawToken = crypto.randomBytes(32).toString("hex");
+      const tokenHash = sha256Hex(rawToken);
+      const perms = normalizeDoctorPermissions(proposedPermissions, DEFAULT_DOCTOR_SCOPES);
+      const cleanMessage = message ? String(message).trim().slice(0, 500) : null;
+      const isDemo = req.user.email?.endsWith(".demo") || targetPatient.email?.endsWith(".demo") ? 1 : 0;
+
+      runTransaction(db, () => {
+        // Guarantee a verified-ownership doctor profile row exists for invitation metadata
+        const docProf = db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id);
+        if (!docProf) {
+          db.prepare(`
+            INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, verified, created_at)
+            VALUES (?, ?, ?, 'General Medicine', ?, NULL, 'MediSense Clinic', 0, ?)
+          `).run(crypto.randomUUID(), req.user.id, req.user.name, req.user.email, now);
+        }
+
+        db.prepare(`
+          INSERT INTO doctor_invitations
+            (id, doctor_user_id, patient_user_id, token_hash, status, message, proposed_permissions_json, expires_at, is_demo, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+        `).run(
+          invId,
+          req.user.id,
+          targetPatient.id,
+          tokenHash,
+          cleanMessage,
+          JSON.stringify(perms),
+          expiresAt,
+          isDemo,
+          now,
+          now
+        );
+
+        recordInvitationAudit({
+          invitationId: invId,
+          actorUserId: req.user.id,
+          actorRole: "doctor",
+          eventType: "INVITATION_SENT",
+          previousStatus: null,
+          newStatus: "pending",
+          metadata: { expiresAt, proposedPermissions: perms },
+          ip: req.ip,
+        });
+
+        db.prepare(`
+          INSERT INTO notifications (id, user_id, notif_type, category, severity, message, notif_date, is_read)
+          VALUES (?, ?, 'doctor_invitation', 'care', 'info', ?, ?, 0)
+        `).run(
+          `${targetPatient.id}:inv-${invId}`,
+          targetPatient.id,
+          `${req.user.name} sent you a clinician connection invitation. Review it under Care → Doctor Invitations.`,
+          now.slice(0, 10)
+        );
+      });
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: "DOCTOR_INVITATION_SENT",
+        resourceType: "doctor_invitation",
+        resourceId: invId,
+        ip: req.ip,
+        metadata: { expiresAt, isDemo: Boolean(isDemo) },
+      });
+
+      return res.status(201).json({
+        invitation: {
+          id: invId,
+          status: "pending",
+          patientName: targetPatient.name,
+          patientEmail: maskEmailAddress(targetPatient.email),
+          message: cleanMessage,
+          proposedPermissions: perms,
+          expiresAt,
+          isDemo: Boolean(isDemo),
+          createdAt: now,
+        },
+      });
+    }
+  );
+
+  function handleCancelDoctorInvitation(req, res) {
+    expireStaleInvitations({ doctorUserId: req.user.id });
+    const now = new Date().toISOString();
+    let result;
+    try {
+      result = runTransaction(db, () => {
+        const inv = toPlain(
+          db.prepare("SELECT * FROM doctor_invitations WHERE id = ? AND doctor_user_id = ?").get(req.params.id, req.user.id)
+        );
+        if (!inv) return { status: 404, error: "Invitation not found." };
+        if (inv.status !== "pending") {
+          return { status: 409, error: `Cannot cancel invitation with status "${inv.status}".` };
+        }
+        db.prepare(`
+          UPDATE doctor_invitations
+          SET status = 'cancelled', cancelled_at = ?, updated_at = ?
+          WHERE id = ? AND status = 'pending'
+        `).run(now, now, inv.id);
+
+        recordInvitationAudit({
+          invitationId: inv.id,
+          actorUserId: req.user.id,
+          actorRole: "doctor",
+          eventType: "INVITATION_CANCELLED",
+          previousStatus: "pending",
+          newStatus: "cancelled",
+          ip: req.ip,
+        });
+        return { status: 200, id: inv.id };
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || "Unable to cancel invitation." });
+    }
+    if (result.status !== 200) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    logAudit(db, {
+      userId: req.user.id,
+      action: "DOCTOR_INVITATION_CANCELLED",
+      resourceType: "doctor_invitation",
+      resourceId: result.id,
+      ip: req.ip,
+    });
+    return res.json({ ok: true, status: "cancelled" });
+  }
+
+  app.post("/api/doctor/invitations/:id/cancel", requireAuth, requireRole("doctor"), inviteLimiter, handleCancelDoctorInvitation);
+  app.delete("/api/doctor/invitations/:id", requireAuth, requireRole("doctor"), inviteLimiter, handleCancelDoctorInvitation);
+
   app.get("/api/doctor/patients", requireAuth, requireRole("doctor"), (req, res) => {
     const rels = db
       .prepare(`
         SELECT dpr.*, u.name AS patient_name, u.email AS patient_email
         FROM doctor_patient_relationships dpr
         JOIN users u ON u.id = dpr.patient_user_id
-        WHERE dpr.doctor_user_id = ? AND dpr.status != 'revoked'
+        WHERE dpr.doctor_user_id = ? AND dpr.status IN ('accepted', 'active')
         ORDER BY dpr.updated_at DESC
       `)
       .all(req.user.id)
@@ -1631,6 +2094,10 @@ export function createApp(options = {}) {
       const permissions = JSON.parse(rel.permissions_json || "{}");
       patients.push({
         relationshipId: rel.id,
+        invitationId: rel.invitation_id || null,
+        status: rel.status,
+        consentGrantedAt: rel.consent_granted_at || rel.created_at,
+        isDemo: Boolean(rel.is_demo),
         patientUserId: rel.patient_user_id,
         patientName: primaryPatient.name || rel.patient_name,
         patientEmail: rel.patient_email,
@@ -1644,13 +2111,8 @@ export function createApp(options = {}) {
   });
 
   app.get("/api/doctor/patients/:patientId", requireAuth, requireRole("doctor"), (req, res) => {
-    const rel = toPlain(
-      db.prepare(`
-        SELECT * FROM doctor_patient_relationships
-        WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
-      `).get(req.user.id, req.params.patientId)
-    );
-    if (!rel) return res.status(403).json({ error: "Access denied: patient has not granted access to your clinic account." });
+    const rel = getAcceptedDoctorRel(req.user.id, req.params.patientId);
+    if (!rel) return res.status(403).json({ error: "Access denied: patient has not consented to share records with your account." });
 
     const kv = db
       .prepare("SELECT value FROM user_kv_store WHERE user_id = ? AND key = 'medisense_state_v2'")
@@ -1692,12 +2154,7 @@ export function createApp(options = {}) {
     ],
     validateRequest,
     (req, res) => {
-      const rel = toPlain(
-        db.prepare(`
-          SELECT * FROM doctor_patient_relationships
-          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
-        `).get(req.user.id, req.params.patientId)
-      );
+      const rel = getAcceptedDoctorRel(req.user.id, req.params.patientId);
       if (!rel) return res.status(403).json({ error: "Access denied to prescribe for this patient" });
       const perms = JSON.parse(rel.permissions_json || "{}");
       if (perms.medications === false) {
@@ -1808,12 +2265,7 @@ export function createApp(options = {}) {
     ],
     validateRequest,
     (req, res) => {
-      const rel = toPlain(
-        db.prepare(`
-          SELECT * FROM doctor_patient_relationships
-          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
-        `).get(req.user.id, req.params.patientId)
-      );
+      const rel = getAcceptedDoctorRel(req.user.id, req.params.patientId);
       if (!rel) return res.status(403).json({ error: "Access denied to modify prescriptions for this patient" });
       const perms = JSON.parse(rel.permissions_json || "{}");
       if (perms.medications === false) {
@@ -1914,12 +2366,7 @@ export function createApp(options = {}) {
     requireAuth,
     requireRole("doctor"),
     (req, res) => {
-      const rel = toPlain(
-        db.prepare(`
-          SELECT * FROM doctor_patient_relationships
-          WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
-        `).get(req.user.id, req.params.patientId)
-      );
+      const rel = getAcceptedDoctorRel(req.user.id, req.params.patientId);
       if (!rel) return res.status(403).json({ error: "Access denied to remove prescriptions for this patient" });
       const perms = JSON.parse(rel.permissions_json || "{}");
       if (perms.medications === false) {
@@ -1978,10 +2425,14 @@ export function createApp(options = {}) {
         SELECT a.*, u.name AS patient_name, u.email AS patient_email
         FROM appointments a
         JOIN users u ON u.id = a.user_id
-        WHERE a.doctor_id = ? OR a.doctor_id = ?
+        WHERE (a.doctor_id = ? OR a.doctor_id = ?)
+          AND EXISTS (
+            SELECT 1 FROM doctor_patient_relationships dpr
+            WHERE dpr.doctor_user_id = ? AND dpr.patient_user_id = a.user_id AND dpr.status IN ('accepted', 'active')
+          )
         ORDER BY a.visit_date DESC, a.visit_time ASC
       `)
-      .all(docId, req.user.id)
+      .all(docId, req.user.id, req.user.id)
       .map(toPlain);
     res.json({ appointments: appts });
   });
@@ -1993,16 +2444,18 @@ export function createApp(options = {}) {
         id: crypto.randomUUID(),
         user_id: req.user.id,
         name: req.user.name,
-        specialty: "Primary care / Endocrinology",
+        specialty: "General Medicine",
         email: req.user.email,
         phone: null,
         clinic: "MediSense Clinic",
+        credentials: null,
+        verified: 0,
         created_at: new Date().toISOString(),
       };
       db.prepare(`
-        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(profile.id, profile.user_id, profile.name, profile.specialty, profile.email, profile.phone, profile.clinic, profile.created_at);
+        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, credentials, verified, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(profile.id, profile.user_id, profile.name, profile.specialty, profile.email, profile.phone, profile.clinic, profile.credentials, profile.verified, profile.created_at);
     }
     res.json({ profile });
   });
@@ -2016,27 +2469,30 @@ export function createApp(options = {}) {
       body("specialty").optional().trim().isLength({ min: 2, max: 120 }).withMessage("Specialty must be 2-120 characters."),
       body("phone").optional({ nullable: true }).trim().isLength({ max: 40 }),
       body("clinic").optional().trim().isLength({ min: 2, max: 160 }),
+      body("credentials").optional({ nullable: true }).trim().isLength({ max: 160 }),
     ],
     validateRequest,
     (req, res) => {
-      const { name, specialty, phone, clinic } = req.body || {};
+      const { name, specialty, phone, clinic, credentials } = req.body || {};
       const now = new Date().toISOString();
       db.prepare(`
-        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, credentials, verified, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         ON CONFLICT(user_id) DO UPDATE SET
           name=COALESCE(excluded.name, name),
           specialty=COALESCE(excluded.specialty, specialty),
           phone=COALESCE(excluded.phone, phone),
-          clinic=COALESCE(excluded.clinic, clinic)
+          clinic=COALESCE(excluded.clinic, clinic),
+          credentials=COALESCE(excluded.credentials, credentials)
       `).run(
         crypto.randomUUID(),
         req.user.id,
         name || req.user.name,
-        specialty || "Primary Care",
+        specialty || "General Medicine",
         req.user.email,
         phone || null,
         clinic || "MediSense Clinic",
+        credentials || null,
         now
       );
       const updated = toPlain(db.prepare("SELECT * FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
@@ -2047,14 +2503,14 @@ export function createApp(options = {}) {
   app.get("/api/doctors", requireAuth, (req, res) => {
     const doctors = db
       .prepare(`
-        SELECT dp.id, dp.user_id AS userId, dp.name, dp.specialty, dp.email, dp.phone, dp.clinic
+        SELECT dp.id, dp.user_id AS userId, dp.name, dp.specialty, dp.clinic, dp.credentials, dp.verified, dp.email
         FROM doctor_profiles dp
         JOIN users u ON u.id = dp.user_id
         WHERE u.role = 'doctor'
         ORDER BY dp.name ASC
       `)
       .all()
-      .map(toPlain);
+      .map((d) => ({ ...toPlain(d), verified: Boolean(d.verified) }));
     res.json({ doctors });
   });
 
@@ -2152,16 +2608,295 @@ export function createApp(options = {}) {
     res.json({ ok: true });
   });
 
+  app.get("/api/care/invitations", requireAuth, requireRole("patient"), (req, res) => {
+    expireStaleInvitations({ patientUserId: req.user.id });
+    const rows = db
+      .prepare(`
+        SELECT di.id, di.doctor_user_id, di.status, di.message, di.proposed_permissions_json,
+               di.expires_at, di.is_demo, di.responded_at, di.cancelled_at, di.revoked_at, di.created_at, di.updated_at,
+               u.name AS doctor_name, u.email_verified AS doctor_account_verified,
+               dp.specialty, dp.clinic, dp.credentials, dp.verified AS profile_verified
+        FROM doctor_invitations di
+        JOIN users u ON u.id = di.doctor_user_id
+        LEFT JOIN doctor_profiles dp ON dp.user_id = di.doctor_user_id
+        WHERE di.patient_user_id = ?
+        ORDER BY
+          CASE WHEN di.status = 'pending' THEN 0 ELSE 1 END ASC,
+          di.created_at DESC
+      `)
+      .all(req.user.id)
+      .map(toPlain);
+
+    const eventsByInv = new Map();
+    const auditRows = db
+      .prepare(`
+        SELECT iae.*
+        FROM invitation_audit_events iae
+        JOIN doctor_invitations di ON di.id = iae.invitation_id
+        WHERE di.patient_user_id = ?
+        ORDER BY iae.created_at ASC
+      `)
+      .all(req.user.id)
+      .map(toPlain);
+    for (const ev of auditRows) {
+      if (!eventsByInv.has(ev.invitation_id)) eventsByInv.set(ev.invitation_id, []);
+      eventsByInv.get(ev.invitation_id).push({
+        id: ev.id,
+        eventType: ev.event_type,
+        previousStatus: ev.previous_status,
+        newStatus: ev.new_status,
+        actorRole: ev.actor_role,
+        createdAt: ev.created_at,
+      });
+    }
+
+    const invitations = rows.map((inv) => {
+      let proposedPermissions = { ...DEFAULT_DOCTOR_SCOPES };
+      try { proposedPermissions = normalizeDoctorPermissions(JSON.parse(inv.proposed_permissions_json || "{}")); } catch {}
+      const verified = Boolean(inv.profile_verified);
+      return {
+        id: inv.id,
+        doctorUserId: inv.doctor_user_id,
+        doctorName: inv.doctor_name,
+        specialty: inv.specialty || "General Medicine",
+        clinic: verified && inv.clinic ? inv.clinic : inv.clinic || null,
+        credentials: verified && inv.credentials ? inv.credentials : null,
+        verified,
+        message: inv.message || null,
+        proposedPermissions,
+        status: inv.status,
+        isDemo: Boolean(inv.is_demo),
+        expiresAt: inv.expires_at,
+        respondedAt: inv.responded_at,
+        cancelledAt: inv.cancelled_at,
+        revokedAt: inv.revoked_at,
+        createdAt: inv.created_at,
+        updatedAt: inv.updated_at,
+        auditTrail: eventsByInv.get(inv.id) || [],
+      };
+    });
+
+    res.json({ invitations });
+  });
+
+  app.post(
+    "/api/care/invitations/:id/accept",
+    requireAuth,
+    requireRole("patient"),
+    inviteLimiter,
+    [body("permissions").optional().isObject()],
+    validateRequest,
+    (req, res) => {
+      const now = new Date().toISOString();
+      let outcome;
+      try {
+        outcome = runTransaction(db, () => {
+          const inv = toPlain(
+            db.prepare("SELECT * FROM doctor_invitations WHERE id = ? AND patient_user_id = ?").get(req.params.id, req.user.id)
+          );
+          if (!inv) return { status: 404, code: "INVITATION_NOT_FOUND", error: "Doctor invitation not found." };
+
+          if (inv.status === "pending" && String(inv.expires_at) <= now) {
+            db.prepare("UPDATE doctor_invitations SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'").run(now, inv.id);
+            recordInvitationAudit({
+              invitationId: inv.id,
+              actorUserId: req.user.id,
+              actorRole: "system",
+              eventType: "INVITATION_EXPIRED",
+              previousStatus: "pending",
+              newStatus: "expired",
+              metadata: { checkedDuringAccept: true },
+              ip: req.ip,
+            });
+            return { status: 410, code: "INVITATION_EXPIRED", error: "This invitation has expired." };
+          }
+
+          if (inv.status !== "pending") {
+            return {
+              status: inv.status === "expired" ? 410 : 409,
+              code: `INVITATION_${String(inv.status).toUpperCase()}`,
+              error: `Invitation has already been ${inv.status} and cannot be accepted again.`,
+            };
+          }
+
+          let proposed = { ...DEFAULT_DOCTOR_SCOPES };
+          try { proposed = normalizeDoctorPermissions(JSON.parse(inv.proposed_permissions_json || "{}")); } catch {}
+          const consentedPerms = normalizeDoctorPermissions(req.body?.permissions, proposed);
+
+          const updInv = db.prepare(`
+            UPDATE doctor_invitations
+            SET status = 'accepted', responded_at = ?, updated_at = ?
+            WHERE id = ? AND patient_user_id = ? AND status = 'pending'
+          `).run(now, now, inv.id, req.user.id);
+          if (updInv.changes === 0) {
+            return { status: 409, code: "INVITATION_ALREADY_USED", error: "Invitation was already processed." };
+          }
+
+          const relId = `doc-rel-${inv.doctor_user_id}-${req.user.id}`;
+          db.prepare(`
+            INSERT INTO doctor_patient_relationships
+              (id, doctor_user_id, patient_user_id, invitation_id, status, permissions_json, is_demo, consent_granted_at, consent_revoked_at, consent_policy_version, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'accepted', ?, ?, ?, NULL, '1.0', ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              invitation_id=excluded.invitation_id,
+              status='accepted',
+              permissions_json=excluded.permissions_json,
+              is_demo=excluded.is_demo,
+              consent_granted_at=excluded.consent_granted_at,
+              consent_revoked_at=NULL,
+              updated_at=excluded.updated_at
+          `).run(relId, inv.doctor_user_id, req.user.id, inv.id, JSON.stringify(consentedPerms), inv.is_demo ? 1 : 0, now, now, now);
+
+          syncRelationshipPermissionsTable(db, relId, consentedPerms, now);
+
+          db.prepare(`
+            INSERT INTO consent_records (id, user_id, consent_type, policy_version, granted, ip_address, granted_at, revoked_at)
+            VALUES (?, ?, ?, '1.0', 1, ?, ?, NULL)
+          `).run(crypto.randomUUID(), req.user.id, `doctor_care_sharing:${inv.doctor_user_id}`, req.ip || null, now);
+
+          recordInvitationAudit({
+            invitationId: inv.id,
+            relationshipId: relId,
+            actorUserId: req.user.id,
+            actorRole: "patient",
+            eventType: "INVITATION_ACCEPTED",
+            previousStatus: "pending",
+            newStatus: "accepted",
+            metadata: { permissions: consentedPerms, consentGrantedAt: now },
+            ip: req.ip,
+          });
+
+          const docRow = toPlain(
+            db.prepare(`
+              SELECT u.name AS doctor_name, u.email AS doctor_email, dp.specialty, dp.clinic, dp.credentials, dp.verified
+              FROM users u
+              LEFT JOIN doctor_profiles dp ON dp.user_id = u.id
+              WHERE u.id = ?
+            `).get(inv.doctor_user_id)
+          );
+
+          return {
+            status: 200,
+            relationship: {
+              relationshipId: relId,
+              invitationId: inv.id,
+              doctorUserId: inv.doctor_user_id,
+              doctorName: docRow?.doctor_name || "Doctor",
+              doctorEmail: docRow?.doctor_email || null,
+              specialty: docRow?.specialty || "General Medicine",
+              clinic: docRow?.clinic || null,
+              credentials: docRow?.verified ? docRow?.credentials : null,
+              verified: Boolean(docRow?.verified),
+              status: "accepted",
+              isDemo: Boolean(inv.is_demo),
+              permissions: consentedPerms,
+              consentGrantedAt: now,
+              updatedAt: now,
+            },
+          };
+        });
+      } catch (err) {
+        return res.status(500).json({ error: err.message || "Failed to accept invitation." });
+      }
+
+      if (outcome.status !== 200) {
+        return res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
+      }
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: "DOCTOR_INVITATION_ACCEPTED",
+        resourceType: "doctor_relationship",
+        resourceId: outcome.relationship.relationshipId,
+        ip: req.ip,
+        metadata: { invitationId: req.params.id, permissions: outcome.relationship.permissions },
+      });
+
+      return res.json({ ok: true, relationship: outcome.relationship });
+    }
+  );
+
+  app.post("/api/care/invitations/:id/decline", requireAuth, requireRole("patient"), inviteLimiter, (req, res) => {
+    const now = new Date().toISOString();
+    let outcome;
+    try {
+      outcome = runTransaction(db, () => {
+        const inv = toPlain(
+          db.prepare("SELECT * FROM doctor_invitations WHERE id = ? AND patient_user_id = ?").get(req.params.id, req.user.id)
+        );
+        if (!inv) return { status: 404, code: "INVITATION_NOT_FOUND", error: "Doctor invitation not found." };
+
+        if (inv.status === "pending" && String(inv.expires_at) <= now) {
+          db.prepare("UPDATE doctor_invitations SET status = 'expired', updated_at = ? WHERE id = ? AND status = 'pending'").run(now, inv.id);
+          recordInvitationAudit({
+            invitationId: inv.id,
+            actorUserId: req.user.id,
+            actorRole: "system",
+            eventType: "INVITATION_EXPIRED",
+            previousStatus: "pending",
+            newStatus: "expired",
+            ip: req.ip,
+          });
+          return { status: 410, code: "INVITATION_EXPIRED", error: "This invitation has expired." };
+        }
+
+        if (inv.status !== "pending") {
+          return {
+            status: inv.status === "expired" ? 410 : 409,
+            code: `INVITATION_${String(inv.status).toUpperCase()}`,
+            error: `Invitation has already been ${inv.status}.`,
+          };
+        }
+
+        db.prepare(`
+          UPDATE doctor_invitations
+          SET status = 'declined', responded_at = ?, updated_at = ?
+          WHERE id = ? AND patient_user_id = ? AND status = 'pending'
+        `).run(now, now, inv.id, req.user.id);
+
+        recordInvitationAudit({
+          invitationId: inv.id,
+          actorUserId: req.user.id,
+          actorRole: "patient",
+          eventType: "INVITATION_DECLINED",
+          previousStatus: "pending",
+          newStatus: "declined",
+          ip: req.ip,
+        });
+
+        return { status: 200, id: inv.id };
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message || "Failed to decline invitation." });
+    }
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
+    }
+
+    logAudit(db, {
+      userId: req.user.id,
+      action: "DOCTOR_INVITATION_DECLINED",
+      resourceType: "doctor_invitation",
+      resourceId: outcome.id,
+      ip: req.ip,
+    });
+
+    return res.json({ ok: true, status: "declined" });
+  });
+
   app.get("/api/care/doctors", requireAuth, requireRole("patient"), (req, res) => {
     const rows = db
       .prepare(`
-        SELECT dpr.id AS relationship_id, dpr.doctor_user_id, dpr.status, dpr.permissions_json, dpr.updated_at,
+        SELECT dpr.id AS relationship_id, dpr.doctor_user_id, dpr.invitation_id, dpr.status,
+               dpr.permissions_json, dpr.is_demo, dpr.consent_granted_at, dpr.consent_revoked_at,
+               dpr.consent_policy_version, dpr.created_at, dpr.updated_at,
                u.name AS doctor_name, u.email AS doctor_email,
-               dp.specialty, dp.clinic, dp.phone
+               dp.specialty, dp.clinic, dp.phone, dp.credentials, dp.verified
         FROM doctor_patient_relationships dpr
         JOIN users u ON u.id = dpr.doctor_user_id
         LEFT JOIN doctor_profiles dp ON dp.user_id = dpr.doctor_user_id
-        WHERE dpr.patient_user_id = ? AND dpr.status != 'revoked'
+        WHERE dpr.patient_user_id = ?
         ORDER BY dpr.updated_at DESC
       `)
       .all(req.user.id)
@@ -2171,40 +2906,142 @@ export function createApp(options = {}) {
         try { permissions = JSON.parse(plain.permissions_json || "{}"); } catch {}
         return {
           relationshipId: plain.relationship_id,
+          invitationId: plain.invitation_id || null,
           doctorUserId: plain.doctor_user_id,
           doctorName: plain.doctor_name,
-          doctorEmail: plain.doctor_email,
+          doctorEmail: plain.status === "accepted" || plain.status === "active" ? plain.doctor_email : maskEmailAddress(plain.doctor_email),
           specialty: plain.specialty || "General Medicine",
-          clinic: plain.clinic || "MediSense Clinic",
-          phone: plain.phone || null,
-          status: plain.status,
-          permissions,
+          clinic: plain.clinic || null,
+          phone: plain.status === "accepted" || plain.status === "active" ? plain.phone || null : null,
+          credentials: plain.verified ? plain.credentials || null : null,
+          verified: Boolean(plain.verified),
+          status: plain.status === "active" ? "accepted" : plain.status,
+          isDemo: Boolean(plain.is_demo),
+          permissions: normalizeDoctorPermissions(permissions, {}),
+          consentGrantedAt: plain.consent_granted_at || plain.created_at,
+          consentRevokedAt: plain.consent_revoked_at || null,
+          consentPolicyVersion: plain.consent_policy_version || "1.0",
           updatedAt: plain.updated_at,
         };
       });
-    res.json({ doctors: rows });
+
+    const activeDoctors = rows.filter((r) => r.status === "accepted");
+    const history = rows.filter((r) => r.status !== "accepted");
+    res.json({ doctors: activeDoctors, history });
   });
 
-  app.delete("/api/care/share-doctor/:doctorId", requireAuth, requireRole("patient"), (req, res) => {
-    const info = db
-      .prepare(`
+  app.patch(
+    "/api/care/doctors/:doctorId/permissions",
+    requireAuth,
+    requireRole("patient"),
+    [body("permissions").isObject().withMessage("permissions object is required.")],
+    validateRequest,
+    (req, res) => {
+      const now = new Date().toISOString();
+      const rel = toPlain(
+        db.prepare(`
+          SELECT * FROM doctor_patient_relationships
+          WHERE patient_user_id = ? AND (doctor_user_id = ? OR id = ?) AND status IN ('accepted', 'active')
+        `).get(req.user.id, req.params.doctorId, req.params.doctorId)
+      );
+      if (!rel) {
+        return res.status(404).json({ error: "Active doctor relationship not found." });
+      }
+      let existingPerms = { ...DEFAULT_DOCTOR_SCOPES };
+      try { existingPerms = normalizeDoctorPermissions(JSON.parse(rel.permissions_json || "{}")); } catch {}
+      const updatedPerms = normalizeDoctorPermissions(req.body.permissions, existingPerms);
+
+      runTransaction(db, () => {
+        db.prepare(`
+          UPDATE doctor_patient_relationships
+          SET permissions_json = ?, updated_at = ?
+          WHERE id = ?
+        `).run(JSON.stringify(updatedPerms), now, rel.id);
+        syncRelationshipPermissionsTable(db, rel.id, updatedPerms, now);
+        recordInvitationAudit({
+          invitationId: rel.invitation_id || null,
+          relationshipId: rel.id,
+          actorUserId: req.user.id,
+          actorRole: "patient",
+          eventType: "RELATIONSHIP_PERMISSIONS_UPDATED",
+          previousStatus: rel.status,
+          newStatus: rel.status,
+          metadata: { permissions: updatedPerms },
+          ip: req.ip,
+        });
+      });
+
+      logAudit(db, {
+        userId: req.user.id,
+        action: "DOCTOR_PERMISSIONS_UPDATED",
+        resourceType: "doctor_relationship",
+        resourceId: rel.id,
+        ip: req.ip,
+        metadata: { permissions: updatedPerms },
+      });
+
+      return res.json({ ok: true, permissions: updatedPerms, updatedAt: now });
+    }
+  );
+
+  function handleRevokeDoctorRelationship(req, res) {
+    const now = new Date().toISOString();
+    let revokedRel = null;
+    runTransaction(db, () => {
+      const rel = toPlain(
+        db.prepare(`
+          SELECT * FROM doctor_patient_relationships
+          WHERE patient_user_id = ? AND (doctor_user_id = ? OR id = ?) AND status IN ('accepted', 'active')
+        `).get(req.user.id, req.params.doctorId, req.params.doctorId)
+      );
+      if (!rel) return;
+
+      db.prepare(`
         UPDATE doctor_patient_relationships
-        SET status = 'revoked', updated_at = ?
-        WHERE patient_user_id = ? AND (doctor_user_id = ? OR id = ?) AND status != 'revoked'
-      `)
-      .run(new Date().toISOString(), req.user.id, req.params.doctorId, req.params.doctorId);
-    if (info.changes === 0) {
+        SET status = 'revoked', consent_revoked_at = ?, updated_at = ?
+        WHERE id = ?
+      `).run(now, now, rel.id);
+
+      db.prepare(`
+        UPDATE doctor_invitations
+        SET status = 'revoked', revoked_at = ?, updated_at = ?
+        WHERE (id = ? OR (doctor_user_id = ? AND patient_user_id = ?)) AND status = 'accepted'
+      `).run(now, now, rel.invitation_id || "", rel.doctor_user_id, req.user.id);
+
+      db.prepare(`
+        INSERT INTO consent_records (id, user_id, consent_type, policy_version, granted, ip_address, granted_at, revoked_at)
+        VALUES (?, ?, ?, '1.0', 0, ?, ?, ?)
+      `).run(crypto.randomUUID(), req.user.id, `doctor_care_sharing:${rel.doctor_user_id}`, req.ip || null, now, now);
+
+      recordInvitationAudit({
+        invitationId: rel.invitation_id || null,
+        relationshipId: rel.id,
+        actorUserId: req.user.id,
+        actorRole: "patient",
+        eventType: "RELATIONSHIP_REVOKED",
+        previousStatus: rel.status,
+        newStatus: "revoked",
+        ip: req.ip,
+      });
+
+      revokedRel = rel;
+    });
+
+    if (!revokedRel) {
       return res.status(404).json({ error: "Doctor share relationship not found." });
     }
     logAudit(db, {
       userId: req.user.id,
       action: "DOCTOR_SHARE_REVOKED",
       resourceType: "doctor_relationship",
-      resourceId: req.params.doctorId,
+      resourceId: revokedRel.id,
       ip: req.ip,
     });
-    res.json({ ok: true, revoked: true });
-  });
+    res.json({ ok: true, revoked: true, consentRevokedAt: now });
+  }
+
+  app.post("/api/care/doctors/:doctorId/revoke", requireAuth, requireRole("patient"), handleRevokeDoctorRelationship);
+  app.delete("/api/care/share-doctor/:doctorId", requireAuth, requireRole("patient"), handleRevokeDoctorRelationship);
 
   app.post(
     "/api/care/share-doctor",
@@ -2218,30 +3055,45 @@ export function createApp(options = {}) {
       if (!doctorUser) {
         return res.status(404).json({ error: "No registered doctor found with that email address." });
       }
-      const permissions = {
-        medications: true,
-        vitals: true,
-        glucose: true,
-        activity: false,
-        sleep: false,
-        nutrition: false,
-        records: true,
-        ...(req.body.permissions || {}),
-      };
+      // Enforce explicit invitation -> consent before any doctor relationship becomes active
+      const existingRel = getAcceptedDoctorRel(doctorUser.id, req.user.id);
+      if (!existingRel) {
+        return res.status(409).json({
+          error: "No active doctor-patient connection exists yet. Accept an invitation from this doctor under Care → Doctor Invitations first.",
+          code: "INVITATION_REQUIRED",
+        });
+      }
+
+      let currentPerms = { ...DEFAULT_DOCTOR_SCOPES };
+      try { currentPerms = normalizeDoctorPermissions(JSON.parse(existingRel.permissions_json || "{}")); } catch {}
+      const permissions = normalizeDoctorPermissions(req.body.permissions, currentPerms);
       const now = new Date().toISOString();
-      const relId = `doc-rel-${doctorUser.id}-${req.user.id}`;
-      db.prepare(`
-        INSERT INTO doctor_patient_relationships (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
-        VALUES (?, ?, ?, 'active', ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          permissions_json=excluded.permissions_json, status='active', updated_at=excluded.updated_at
-      `).run(relId, doctorUser.id, req.user.id, JSON.stringify(permissions), now, now);
+
+      runTransaction(db, () => {
+        db.prepare(`
+          UPDATE doctor_patient_relationships
+          SET permissions_json = ?, updated_at = ?
+          WHERE id = ?
+        `).run(JSON.stringify(permissions), now, existingRel.id);
+        syncRelationshipPermissionsTable(db, existingRel.id, permissions, now);
+        recordInvitationAudit({
+          invitationId: existingRel.invitation_id || null,
+          relationshipId: existingRel.id,
+          actorUserId: req.user.id,
+          actorRole: "patient",
+          eventType: "RELATIONSHIP_PERMISSIONS_UPDATED",
+          previousStatus: existingRel.status,
+          newStatus: existingRel.status,
+          metadata: { permissions },
+          ip: req.ip,
+        });
+      });
 
       logAudit(db, {
         userId: req.user.id,
-        action: "DOCTOR_SHARE_GRANTED",
+        action: "DOCTOR_PERMISSIONS_UPDATED",
         resourceType: "doctor_relationship",
-        resourceId: relId,
+        resourceId: existingRel.id,
         ip: req.ip,
         metadata: { doctorEmail: email, permissions },
       });
@@ -2258,9 +3110,7 @@ export function createApp(options = {}) {
         return res.status(403).json({ error: "Cannot access messages for another patient" });
       }
     } else if (req.user.role === "doctor") {
-      const rel = db
-        .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
-        .get(req.user.id, targetPatientId);
+      const rel = getAcceptedDoctorRel(req.user.id, targetPatientId);
       if (!rel) return res.status(403).json({ error: "Not authorized to view messages with this patient" });
     } else {
       return res.status(403).json({ error: "Not authorized to access patient-doctor messages" });
@@ -2294,9 +3144,7 @@ export function createApp(options = {}) {
           return res.status(403).json({ error: "Cannot send message as another patient" });
         }
       } else if (req.user.role === "doctor") {
-        const rel = db
-          .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
-          .get(req.user.id, targetPatientId);
+        const rel = getAcceptedDoctorRel(req.user.id, targetPatientId);
         if (!rel) return res.status(403).json({ error: "Not authorized to message this patient" });
       } else {
         return res.status(403).json({ error: "Not authorized to send patient-doctor messages" });
@@ -2349,9 +3197,7 @@ export function createApp(options = {}) {
         return res.status(403).json({ error: "Cannot update messages for another patient" });
       }
     } else if (req.user.role === "doctor") {
-      const rel = db
-        .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
-        .get(req.user.id, targetPatientId);
+      const rel = getAcceptedDoctorRel(req.user.id, targetPatientId);
       if (!rel) return res.status(403).json({ error: "Not authorized for this patient's thread" });
     } else {
       return res.status(403).json({ error: "Not authorized to update patient-doctor messages" });
@@ -2397,9 +3243,13 @@ export function createApp(options = {}) {
         SELECT a.*, u.name AS patient_name, u.email AS patient_email
         FROM appointments a
         JOIN users u ON u.id = a.user_id
-        WHERE a.doctor_id = ? OR a.doctor_id = ?
+        WHERE (a.doctor_id = ? OR a.doctor_id = ?)
+          AND EXISTS (
+            SELECT 1 FROM doctor_patient_relationships dpr
+            WHERE dpr.doctor_user_id = ? AND dpr.patient_user_id = a.user_id AND dpr.status IN ('accepted', 'active')
+          )
         ORDER BY a.visit_date DESC, a.visit_time ASC
-      `).all(docId, req.user.id).map(toPlain);
+      `).all(docId, req.user.id, req.user.id).map(toPlain);
     } else {
       appts = db.prepare("SELECT * FROM appointments WHERE user_id = ? ORDER BY visit_date DESC, visit_time ASC").all(req.user.id).map(toPlain);
     }
@@ -2462,6 +3312,12 @@ export function createApp(options = {}) {
         }
       }
 
+      let resolvedDocName = doctorName ? String(doctorName).trim() : null;
+      if (resolvedDocUserId) {
+        const docRow = toPlain(db.prepare("SELECT name FROM users WHERE id = ?").get(resolvedDocUserId));
+        if (docRow?.name) resolvedDocName = docRow.name;
+      }
+
       runTransaction(db, () => {
         db.prepare(`
           INSERT INTO appointments (id, user_id, doctor_id, doctor_name, visit_date, visit_time, visit_type, location, status, consultation_notes, updated_at)
@@ -2470,7 +3326,7 @@ export function createApp(options = {}) {
           apptId,
           req.user.id,
           resolvedDocUserId || doctorId || null,
-          doctorName || "Dr. Sarah Chen",
+          resolvedDocName || "Clinician",
           normDate,
           visitTime,
           visitType,
@@ -2487,14 +3343,6 @@ export function createApp(options = {}) {
             targetSlot.id
           );
         }
-
-        if (resolvedDocUserId) {
-          const relId = `doc-rel-${resolvedDocUserId}-${req.user.id}`;
-          db.prepare(`
-            INSERT OR IGNORE INTO doctor_patient_relationships (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
-            VALUES (?, ?, ?, 'active', ?, ?, ?)
-          `).run(relId, resolvedDocUserId, req.user.id, JSON.stringify({ medications: true, vitals: true, records: true }), now, now);
-        }
       });
 
       logAudit(db, {
@@ -2503,7 +3351,7 @@ export function createApp(options = {}) {
         resourceType: "appointment",
         resourceId: apptId,
         ip: req.ip,
-        metadata: { visitDate: normDate, visitTime, doctorName },
+        metadata: { visitDate: normDate, visitTime, doctorName: resolvedDocName || null },
       });
 
       res.status(201).json({
@@ -2511,7 +3359,7 @@ export function createApp(options = {}) {
           id: apptId,
           user_id: req.user.id,
           doctor_id: resolvedDocUserId || doctorId,
-          doctor_name: doctorName || "Dr. Sarah Chen",
+          doctor_name: resolvedDocName || "Clinician",
           visit_date: normDate,
           visit_time: visitTime,
           visit_type: visitType,
@@ -2541,9 +3389,7 @@ export function createApp(options = {}) {
         const docProf = toPlain(db.prepare("SELECT id FROM doctor_profiles WHERE user_id = ?").get(req.user.id));
         const docId = docProf?.id;
         const matchesDoc = appt.doctor_id === req.user.id || (docId && appt.doctor_id === docId);
-        const rel = db
-          .prepare("SELECT id FROM doctor_patient_relationships WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'")
-          .get(req.user.id, appt.user_id);
+        const rel = getAcceptedDoctorRel(req.user.id, appt.user_id);
         authorized = Boolean(matchesDoc || rel);
       }
       if (!authorized) {

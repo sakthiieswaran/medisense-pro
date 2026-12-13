@@ -156,10 +156,11 @@ export function buildSeedData() {
   const doctor = {
     id: "doc1", name: "Dr. Sarah Chen", specialty: "Internal Medicine & Endocrinology",
     email: "dr.chen@medisense.demo", phone: "+1 555-0188", clinic: "MediSense Clinic — Suite 4B",
+    credentials: "MD, FACP · Board-Certified Endocrinology", verified: true, isDemo: true,
   };
   const doctors = [
     doctor,
-    { id: "doc2", name: "Dr. Vikram Rao", specialty: "Cardiology", email: "dr.rao@medisense.demo", phone: "+1 555-0194", clinic: "MediSense Heart & Vascular Center" },
+    { id: "doc2", name: "Dr. Vikram Rao", specialty: "Cardiology", email: "dr.rao@medisense.demo", phone: "+1 555-0194", clinic: "MediSense Heart & Vascular Center", credentials: "MD, FACC · Non-Invasive Cardiology", verified: true, isDemo: true },
   ];
 
   // ---- Patient 1: Alex Johnson (the demo patient login) ----
@@ -296,15 +297,18 @@ export function buildSeedData() {
         { id: uid(), date: addDays(todayISO(), -95), time: "14:30", doctorId: "doc2", doctorName: "Dr. Vikram Rao", type: "Cardiology Baseline Consult", location: "MediSense Heart & Vascular Center", status: "completed", notes: "Resting ECG normal sinus rhythm. Continue Lisinopril 10mg QD." },
       ],
       careTeam: [
-        { id: uid(), name: "Dr. Sarah Chen", role: "Primary care / Endocrinology", type: "doctor", doctorId: "doc1" },
-        { id: uid(), name: "Dr. Vikram Rao", role: "Cardiology", type: "doctor", doctorId: "doc2" },
-        { id: uid(), name: "Priya Johnson", role: "Spouse · Primary Caregiver", type: "caregiver" },
+        { id: uid(), name: "Dr. Sarah Chen", role: "Primary care / Endocrinology", type: "doctor", doctorId: "doc1", specialty: "Internal Medicine & Endocrinology", clinic: "MediSense Clinic — Suite 4B", credentials: "MD, FACP · Board-Certified Endocrinology", verified: true, status: "accepted", consentGrantedAt: addDays(todayISO(), -60), isDemo: true },
+        { id: uid(), name: "Dr. Vikram Rao", role: "Cardiology", type: "doctor", doctorId: "doc2", specialty: "Cardiology", clinic: "MediSense Heart & Vascular Center", credentials: "MD, FACC · Non-Invasive Cardiology", verified: true, status: "accepted", consentGrantedAt: addDays(todayISO(), -95), isDemo: true },
+        { id: uid(), name: "Priya Johnson", role: "Spouse · Primary Caregiver", type: "caregiver", isDemo: true },
       ],
       healthShares: [
-        { id: uid(), granteeName: "Dr. Sarah Chen", granteeType: "doctor", doctorId: "doc1",
+        { id: uid(), granteeName: "Dr. Sarah Chen", granteeType: "doctor", doctorId: "doc1", status: "accepted", isDemo: true,
           categories: { medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: true, records: true },
           until: null, ongoing: true, grantedDate: addDays(todayISO(), -60) },
-        { id: uid(), granteeName: "Priya Johnson", granteeType: "caregiver",
+        { id: uid(), granteeName: "Dr. Vikram Rao", granteeType: "doctor", doctorId: "doc2", status: "accepted", isDemo: true,
+          categories: { medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: true },
+          until: null, ongoing: true, grantedDate: addDays(todayISO(), -95) },
+        { id: uid(), granteeName: "Priya Johnson", granteeType: "caregiver", isDemo: true,
           categories: { medications: true, vitals: true, glucose: true, activity: true, sleep: true, records: true },
           until: null, ongoing: true, grantedDate: addDays(todayISO(), -60) },
       ],
@@ -328,19 +332,17 @@ export function buildSeedData() {
       emergencyContact: { name: "Mateo Alvarez", relation: "Son", phone: "+1 555-0244" }, conditions: "Hypothyroidism, Hyperlipidemia", allergies: "Latex",
       medications: p2Meds, logs: p2Logs, healthRecords: p1Health.slice(-30).map((h, i) => ({ ...h, id: `p2hr-${i}`, glucose: Math.max(85, h.glucose - 14) })),
       notifications: [
-        { id: uid(), type: "appointment", category: "appointment", severity: "info", message: "Upcoming lab & thyroid review scheduled with Dr. Sarah Chen.", date: todayISO(), read: false },
+        { id: uid(), type: "doctor_invitation", category: "care", severity: "info", message: "You have a pending clinician connection invitation to review under Care → Doctor Invitations.", date: todayISO(), read: false },
       ], aiMessages: [], nextVisit: null,
-      messages: [
-        { id: uid(), sender: "doctor", text: "Your recent TSH came back at 2.1 mIU/L — right on target.", date: addDays(todayISO(), -4), time: "14:20", read: true },
-      ],
+      messages: [],
       activity: makeActivity(30), sleep: makeSleep(30), nutrition: makeNutrition(14), hydration: makeHydration(14),
       mobility: makeMobility(30), mentalWellbeing: makeMentalWellbeing(14), workouts: makeWorkouts(30),
       body: { heightCm: 163, bodyFatPct: 26, leanMassKg: 44, waistCm: 79, history: [] },
       records: { conditions: [{ id: uid(), name: "Hypothyroidism", dateAdded: addDays(todayISO(), -900), status: "Ongoing", notes: "" }], allergies: [], labResults: [
         { id: uid(), test: "TSH", result: "2.1", unit: "mIU/L", referenceRange: "0.4–4.0", date: addDays(todayISO(), -45), notes: "" },
       ], immunizations: [], procedures: [], documents: [] },
-      careTeam: [{ id: uid(), name: "Dr. Sarah Chen", role: "Primary care", type: "doctor", doctorId: "doc1" }],
-      healthShares: [{ id: uid(), granteeName: "Dr. Sarah Chen", granteeType: "doctor", doctorId: "doc1", categories: { medications: true, vitals: true, records: true }, ongoing: true }],
+      careTeam: [],
+      healthShares: [],
       dataSources: [{ id: uid(), name: "MediSense manual entry", type: "manual", connected: true, lastSync: todayISO() }],
       goals: { dailySteps: 8000, sleepHours: 8, adherencePct: 95, weightTargetKg: null },
       dashboardPrefs: {
@@ -364,7 +366,7 @@ export function buildSeedData() {
         allergies: [{ id: uid(), allergen: "Sulfa drugs", reaction: "Skin rash", severity: "Moderate", notes: "" }],
         labResults: [{ id: uid(), test: "LDL Cholesterol", result: "95", unit: "mg/dL", referenceRange: "<100", date: addDays(todayISO(), -60), notes: "" }],
         immunizations: [], procedures: [], documents: [] },
-      careTeam: [{ id: uid(), name: "Dr. Sarah Chen", role: "Cardiology", type: "doctor", doctorId: "doc1" }],
+      careTeam: [],
       healthShares: [],
       dataSources: [{ id: uid(), name: "MediSense manual entry", type: "manual", connected: true, lastSync: todayISO() }],
       goals: { dailySteps: 5000, sleepHours: 7, adherencePct: 90, weightTargetKg: null },
@@ -390,11 +392,150 @@ export function buildSeedData() {
     });
   }
   availability[1].booked = true; availability[1].patientId = "p1";
-  patients[0].nextVisit = { date: availability[1].date, time: availability[1].time, doctorId: "doc1", type: "Follow-up", location: "MediSense Clinic — Room 4" };
-  availability[10].booked = true; availability[10].patientId = "p3";
-  patients[2].nextVisit = { date: availability[10].date, time: availability[10].time, doctorId: "doc1", type: "Follow-up", location: "MediSense Clinic — Room 2" };
+  patients[0].nextVisit = { date: availability[1].date, time: availability[1].time, doctorId: "doc1", doctorName: "Dr. Sarah Chen", type: "Follow-up", location: "MediSense Clinic — Room 4" };
 
-  return { doctor, doctors, availability, patients, settings: { reminders: true, doctorAlerts: true, notificationPrefs: { medication: true, health: true, appointments: true, system: true } } };
+  // Demo doctor invitations spanning all lifecycle states (strictly marked isDemo: true)
+  const doctorInvitations = [
+    {
+      id: "demo-inv-1",
+      patientId: "p1",
+      patientName: "Alex Johnson",
+      doctorId: "doc1",
+      doctorName: "Dr. Sarah Chen",
+      specialty: "Internal Medicine & Endocrinology",
+      clinic: "MediSense Clinic — Suite 4B",
+      credentials: "MD, FACP · Board-Certified Endocrinology",
+      verified: true,
+      status: "accepted",
+      message: "Continuity care for diabetes & hypertension.",
+      proposedPermissions: { medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: true, records: true },
+      createdAt: addDays(todayISO(), -61),
+      expiresAt: addDays(todayISO(), 14),
+      respondedAt: addDays(todayISO(), -60),
+      isDemo: true,
+    },
+    {
+      id: "demo-inv-2",
+      patientId: "p2",
+      patientName: "Elena Alvarez",
+      doctorId: "doc1",
+      doctorName: "Dr. Sarah Chen",
+      specialty: "Internal Medicine & Endocrinology",
+      clinic: "MediSense Clinic — Suite 4B",
+      credentials: "MD, FACP · Board-Certified Endocrinology",
+      verified: true,
+      status: "pending",
+      message: "Please accept to review your thyroid lab results together.",
+      proposedPermissions: { medications: true, vitals: true, glucose: true, activity: false, sleep: false, nutrition: false, records: true },
+      createdAt: todayISO(),
+      expiresAt: addDays(todayISO(), 7),
+      respondedAt: null,
+      isDemo: true,
+    },
+    {
+      id: "demo-inv-3",
+      patientId: "p2",
+      patientName: "Elena Alvarez",
+      doctorId: "doc2",
+      doctorName: "Dr. Vikram Rao",
+      specialty: "Cardiology",
+      clinic: "MediSense Heart & Vascular Center",
+      credentials: "MD, FACC · Non-Invasive Cardiology",
+      verified: true,
+      status: "declined",
+      message: "Optional baseline cardiology screening.",
+      proposedPermissions: { medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: true },
+      createdAt: addDays(todayISO(), -12),
+      expiresAt: addDays(todayISO(), 5),
+      respondedAt: addDays(todayISO(), -10),
+      isDemo: true,
+    },
+    {
+      id: "demo-inv-4",
+      patientId: "p3",
+      patientName: "Robert Diaz",
+      doctorId: "doc1",
+      doctorName: "Dr. Sarah Chen",
+      specialty: "Internal Medicine & Endocrinology",
+      clinic: "MediSense Clinic — Suite 4B",
+      credentials: "MD, FACP · Board-Certified Endocrinology",
+      verified: true,
+      status: "expired",
+      message: "Annual metabolic screening follow-up.",
+      proposedPermissions: { medications: true, vitals: true, glucose: true, activity: false, sleep: false, nutrition: false, records: true },
+      createdAt: addDays(todayISO(), -14),
+      expiresAt: addDays(todayISO(), -4),
+      respondedAt: null,
+      isDemo: true,
+    },
+    {
+      id: "demo-inv-5",
+      patientId: "p3",
+      patientName: "Robert Diaz",
+      doctorId: "doc2",
+      doctorName: "Dr. Vikram Rao",
+      specialty: "Cardiology",
+      clinic: "MediSense Heart & Vascular Center",
+      credentials: "MD, FACC · Non-Invasive Cardiology",
+      verified: true,
+      status: "revoked",
+      message: "Prior cardiology chart access (later revoked by patient).",
+      proposedPermissions: { medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: true },
+      createdAt: addDays(todayISO(), -40),
+      expiresAt: addDays(todayISO(), 2),
+      respondedAt: addDays(todayISO(), -39),
+      revokedAt: addDays(todayISO(), -15),
+      isDemo: true,
+    },
+  ];
+
+  return { doctor, doctors, availability, patients, doctorInvitations, settings: { reminders: true, doctorAlerts: true, notificationPrefs: { medication: true, health: true, appointments: true, system: true } } };
+}
+
+export function emptyClinicData(overrides = {}) {
+  return {
+    doctor: null,
+    doctors: [],
+    availability: [],
+    patients: [],
+    doctorInvitations: [],
+    settings: {
+      reminders: true,
+      doctorAlerts: true,
+      notificationPrefs: { medication: true, health: true, appointments: true, system: true },
+    },
+    ...overrides,
+  };
+}
+
+export function normalizeConnectedDoctor(doc) {
+  if (!doc) return null;
+  const doctorId = doc.doctorUserId || doc.doctorId || doc.id || doc.userId || null;
+  return {
+    ...doc,
+    id: doc.id || doctorId,
+    doctorId,
+    doctorUserId: doc.doctorUserId || doctorId,
+    name: doc.doctorName || doc.name || "Connected clinician",
+    doctorName: doc.doctorName || doc.name || "Connected clinician",
+    email: doc.doctorEmail || doc.email || null,
+    specialty: doc.specialty || "General Medicine",
+    clinic: doc.clinic || null,
+    credentials: doc.credentials || null,
+    verified: Boolean(doc.verified),
+    status: doc.status === "active" ? "accepted" : (doc.status || "accepted"),
+    permissions: doc.permissions || doc.categories || {},
+    consentGrantedAt: doc.consentGrantedAt || doc.grantedDate || doc.createdAt || null,
+    consentRevokedAt: doc.consentRevokedAt || null,
+    isDemo: Boolean(doc.isDemo),
+  };
+}
+
+export function getConnectedDoctors(patient) {
+  if (!patient || !Array.isArray(patient.careTeam)) return [];
+  return patient.careTeam
+    .filter((m) => m && m.type === "doctor" && (!m.status || m.status === "accepted" || m.status === "active"))
+    .map(normalizeConnectedDoctor);
 }
 
 /* ------------------------------ derived data helpers ------------------------------ */

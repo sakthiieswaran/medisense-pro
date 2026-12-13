@@ -4,16 +4,21 @@ import {
   COLORS, Card, Heading, EmptyState, StatTile, SegmentedControl, SeverityDot, ConfirmButton,
   fmtDate, toast, todayISO, addDays, to12h, round1,
 } from "../shared.jsx";
-import { todaysSchedule, computeAdherence } from "../data/seed.js";
+import { todaysSchedule, computeAdherence, getConnectedDoctors, normalizeConnectedDoctor } from "../data/seed.js";
 import { generateInsights, healthTrendSummaries } from "../data/healthRecords.js";
-import { askAI, summarizeReport, isConnected, checkServerHealth, getPrivacySummary } from "../apiStorage.js";
+import { askAI, summarizeReport, isConnected, checkServerHealth, getPrivacySummary, fetchSharedDoctors } from "../apiStorage.js";
 
 /* =========================================================================
    Insights module — AI chat + auto-generated, non-diagnostic observations
    drawn entirely from the central health data layer, plus Reports.
    ========================================================================= */
 
-function buildAIContext(patient, doctor) {
+export function buildAIContext(patient, connectedDoctorsOrSingle) {
+  const connectedDoctorsList = Array.isArray(connectedDoctorsOrSingle)
+    ? connectedDoctorsOrSingle.filter(Boolean)
+    : connectedDoctorsOrSingle
+    ? [connectedDoctorsOrSingle]
+    : [];
   const schedule = todaysSchedule(patient);
   const d7 = computeAdherence(patient.logs, 7);
   const recentMissed = (Array.isArray(patient?.logs) ? patient.logs : [])
@@ -36,7 +41,7 @@ function buildAIContext(patient, doctor) {
   return `Patient first name: ${String(patient.name || "Patient").split(" ")[0]}, age ${patient.age || "n/a"}.
 Conditions: ${conditions}.
 Allergies: ${allergies}.
-Primary doctor: ${doctor?.name || "Unassigned"}${doctor?.specialty ? ` (${doctor.specialty})` : ""}. Next visit: ${patient.nextVisit ? `${patient.nextVisit.date} ${patient.nextVisit.time}` : "not scheduled"}.
+${connectedDoctorsList.length ? `Connected doctors (patient-consented): ${connectedDoctorsList.map((d) => `${d.name}${d.specialty ? ` (${d.specialty})` : ""}${d.clinic ? ` at ${d.clinic}` : ""}`).join("; ")}.` : "Connected doctors: No doctor currently connected (do NOT name or assume a primary doctor)."} Next visit: ${patient.nextVisit ? `${patient.nextVisit.date} ${patient.nextVisit.time}` : "not scheduled"}.
 Today's schedule: ${schedule.map((s) => `${s.name} ${s.dosage} at ${to12h(s.time)} (${s.status})`).join("; ") || "none"}.
 7-day adherence: ${d7}%.
 Recent missed doses (last 14 days): ${recentMissed.join("; ") || "none"}.
@@ -79,7 +84,16 @@ function AIChat({ data, patient, updatePatient }) {
     "When is my next doctor appointment?",
     "Which medications have I missed recently?",
   ];
-  const primaryDoctor = data.doctor || data.doctors?.[0];
+  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  useEffect(() => {
+    setConnectedDoctors(getConnectedDoctors(patient));
+    if (!isConnected()) return;
+    let active = true;
+    fetchSharedDoctors()
+      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [patient]);
 
   useEffect(() => {
     let active = true;
@@ -123,7 +137,7 @@ function AIChat({ data, patient, updatePatient }) {
     try {
       const reply = await askAI({
         messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
-        patientContext: buildAIContext(patient, primaryDoctor),
+        patientContext: buildAIContext(patient, connectedDoctors),
         stream: true,
         onChunk: (partial) => setStreamingReply(partial),
       });
@@ -354,7 +368,8 @@ function Notifications({ patient, updatePatient }) {
   );
 }
 
-function buildReportHtml({ patient, doctor, range, sections, stats, trends, aiSummary }) {
+function buildReportHtml({ patient, doctor, doctors, range, sections, stats, trends, aiSummary }) {
+  const connectedClinicians = Array.isArray(doctors) ? doctors.filter(Boolean) : doctor ? [doctor] : [];
   const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
   const rows = (items) => items.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join("");
   let body = "";
@@ -412,7 +427,7 @@ function buildReportHtml({ patient, doctor, range, sections, stats, trends, aiSu
 </style></head><body>
   <div class="brand">MediSense</div>
   <h1>Health Summary — ${esc(patient.name)}</h1>
-  <div class="meta">Reporting period: last ${range} days · Generated ${todayISO()}${doctor ? ` · Care team: ${esc(doctor.name)}, ${esc(doctor.specialty)}` : ""}</div>
+  <div class="meta">Reporting period: last ${range} days · Generated ${todayISO()}${connectedClinicians.length ? ` · Care team: ${esc(connectedClinicians.map((d) => `${d.name}${d.specialty ? `, ${d.specialty}` : ""}`).join("; "))}` : " · Care team: No doctor connected"}</div>
   ${body || "<p>No sections selected.</p>"}
   <div class="footer">MediSense health summary — informational only and does not constitute medical advice. Review with a qualified healthcare professional.</div>
 </body></html>`;
@@ -421,7 +436,8 @@ function buildReportHtml({ patient, doctor, range, sections, stats, trends, aiSu
 const REPORT_SECTIONS = ["Medications", "Adherence", "Heart Rate", "Blood Pressure", "Glucose", "Weight", "Activity", "Sleep", "Lab Results", "Medical Records"];
 const RANGE_OPTIONS = [{ value: 7, label: "7D" }, { value: 30, label: "30D" }, { value: 90, label: "3M" }];
 
-export function Reports({ patient, doctor }) {
+export function Reports({ patient, doctor, doctors }) {
+  const careClinicians = Array.isArray(doctors) ? doctors.filter(Boolean) : doctor ? [doctor] : [];
   const [range, setRange] = useState(30);
   const [sections, setSections] = useState(new Set(["Medications", "Adherence"]));
   const [aiSummary, setAiSummary] = useState("");
@@ -440,7 +456,7 @@ export function Reports({ patient, doctor }) {
   const generateAiReportSummary = async () => {
     setSummarizing(true);
     try {
-      const content = buildAIContext(patient, doctor);
+      const content = buildAIContext(patient, careClinicians);
       const res = await summarizeReport(`${patient.name} — ${range}-day Health Summary`, content);
       setAiSummary(res.summary || "");
       toast("AI summary generated");
@@ -452,7 +468,7 @@ export function Reports({ patient, doctor }) {
   };
 
   const printReport = () => {
-    const html = buildReportHtml({ patient, doctor, range, sections, stats, trends, aiSummary });
+    const html = buildReportHtml({ patient, doctors: careClinicians, range, sections, stats, trends, aiSummary });
     const win = window.open("", "_blank");
     if (!win) { toast("Allow pop-ups to print or save this report as a PDF", "warning"); return; }
     win.document.write(html);
@@ -548,7 +564,16 @@ export function Reports({ patient, doctor }) {
 
 export default function InsightsHub({ data, patient, updatePatient, initialSection, onConsumeParams }) {
   const [tab, setTab] = useState(initialSection === "reports" ? "reports" : "insights");
-  const primaryDoctor = data.doctor || data.doctors?.[0];
+  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  useEffect(() => {
+    setConnectedDoctors(getConnectedDoctors(patient));
+    if (!isConnected()) return;
+    let active = true;
+    fetchSharedDoctors()
+      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [patient]);
   React.useEffect(() => {
     if (initialSection) { setTab(initialSection); onConsumeParams?.(); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -587,7 +612,7 @@ export default function InsightsHub({ data, patient, updatePatient, initialSecti
       {tab === "insights" && <InsightCards patient={patient} />}
       {tab === "chat" && <AIChat data={data} patient={patient} updatePatient={updatePatient} />}
       {tab === "notifications" && <Notifications patient={patient} updatePatient={updatePatient} />}
-      {tab === "reports" && <Reports patient={patient} doctor={primaryDoctor} />}
+      {tab === "reports" && <Reports patient={patient} doctors={connectedDoctors} />}
     </div>
   );
 }

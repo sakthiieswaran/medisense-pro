@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { motion, Reorder, useDragControls } from "framer-motion";
 import {
   HeartPulse, Pill, Activity as ActivityIcon, Moon, TrendingUp, AlertTriangle,
@@ -10,7 +10,8 @@ import {
   COLORS, SPRING_UI, Card, MotionCard, Heading, StatChip, IconBadge, PinnedCardHeader,
   RingProgress, TripleStat, EmptyState, fmtDateLong, to12h, todayISO, toast, TrendPill, round1,
 } from "../shared.jsx";
-import { todaysSchedule, computeAdherence } from "../data/seed.js";
+import { todaysSchedule, computeAdherence, getConnectedDoctors, normalizeConnectedDoctor } from "../data/seed.js";
+import { fetchSharedDoctors, fetchPatientInvitations, isConnected as isAccountConnected } from "../apiStorage.js";
 import { VITAL_METRICS, metricSeries, seriesStats, healthTrendSummaries, importantAlerts } from "../data/healthRecords.js";
 
 /* =========================================================================
@@ -448,9 +449,15 @@ function AlertsCard({ patient, goTo }) {
   );
 }
 
-function AppointmentCard({ data, patient, goTo }) {
+function AppointmentCard({ patient, goTo }) {
   if (!patient.nextVisit) return null;
-  const doctor = data.doctor || data.doctors?.[0];
+  const connectedDoctors = getConnectedDoctors(patient);
+  const doctor = connectedDoctors.find(
+    (d) =>
+      d.doctorId === patient.nextVisit.doctorId ||
+      d.id === patient.nextVisit.doctorId ||
+      d.name === patient.nextVisit.doctorName
+  ) || (patient.nextVisit.doctorName ? { name: patient.nextVisit.doctorName } : null);
   return (
     <MotionCard className="p-5" onClick={() => goTo("care", { section: "appointments" })}>
       <PinnedCardHeader icon={CalendarDays} label="Upcoming Appointment" tint={COLORS.infoSoft} fg={COLORS.info} />
@@ -642,7 +649,38 @@ export default function TodayDashboard({ data, patient, updatePatient, goTo }) {
   const prefs = prefsOf(patient);
   const adherence7 = computeAdherence(patient.logs, 7);
   const alerts = importantAlerts(patient);
-  const primaryDoctor = data.doctor || data.doctors?.[0];
+  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  const [pendingInvitesCount, setPendingInvitesCount] = useState(() =>
+    (data?.doctorInvitations || []).filter(
+      (inv) => (!inv.patientId || inv.patientId === patient.id) && inv.status === "pending"
+    ).length
+  );
+
+  useEffect(() => {
+    setConnectedDoctors(getConnectedDoctors(patient));
+    if (!isAccountConnected()) {
+      setPendingInvitesCount(
+        (data?.doctorInvitations || []).filter(
+          (inv) => (!inv.patientId || inv.patientId === patient.id) && inv.status === "pending"
+        ).length
+      );
+      return;
+    }
+    let active = true;
+    fetchSharedDoctors()
+      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
+      .catch(() => {});
+    fetchPatientInvitations()
+      .then((res) => {
+        if (active && Array.isArray(res?.invitations)) {
+          setPendingInvitesCount(res.invitations.filter((inv) => inv.status === "pending").length);
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [patient, data?.doctorInvitations]);
+
+  const primaryDoctor = connectedDoctors[0] || null;
 
   const overview = alerts.length > 0
     ? `You have ${alerts.length} alert${alerts.length === 1 ? "" : "s"} to review today.`
@@ -691,6 +729,28 @@ export default function TodayDashboard({ data, patient, updatePatient, goTo }) {
           </button>
         </div>
       </div>
+
+      {/* Care team connection status */}
+      {connectedDoctors.length === 0 && (
+        <Card className="p-3.5 mb-4 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-semibold">No doctor connected</div>
+            <div className="text-[12px]" style={{ color: COLORS.inkSoft }}>
+              {pendingInvitesCount > 0
+                ? `You have ${pendingInvitesCount} pending doctor invitation${pendingInvitesCount === 1 ? "" : "s"} waiting for your review.`
+                : "A doctor can view your shared data only after you accept their invitation."}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => goTo("care", { section: "invitations" })}
+            className="text-[12.5px] font-semibold px-3.5 py-2 rounded-[10px] text-white flex-shrink-0"
+            style={{ background: COLORS.primary }}
+          >
+            View invitations{pendingInvitesCount > 0 ? ` (${pendingInvitesCount})` : ""}
+          </button>
+        </Card>
+      )}
 
       {/* Card grid */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

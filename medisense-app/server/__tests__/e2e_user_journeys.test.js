@@ -227,16 +227,34 @@ describe("End-to-End User Journey Verification (Synthetic Data Only)", () => {
     const docProfile = db.prepare("SELECT * FROM doctor_profiles WHERE user_id = ?").get(doctorUser.id);
     assert.ok(docProfile, "Doctor profile must be automatically created");
 
-    // 4b. Patient shares data with Doctor Patel via /api/care/share-doctor
-    const shareRes = await fetch(`${baseUrl}/api/care/share-doctor`, {
+    // 4b. Doctor Patel searches Sarah and sends consent invitation, then Sarah explicitly accepts
+    const searchPatRes = await fetch(`${baseUrl}/api/doctor/patients/search?q=${encodeURIComponent(patientUser.email)}`, {
+      headers: { Authorization: `Bearer ${doctorToken}` },
+    });
+    assert.equal(searchPatRes.status, 200);
+    const searchPatJson = await searchPatRes.json();
+    assert.equal(searchPatJson.results.length, 1);
+
+    const inviteRes = await fetch(`${baseUrl}/api/doctor/invitations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${doctorToken}` },
+      body: JSON.stringify({
+        patientRef: searchPatJson.results[0].patientRef,
+        message: "Please connect so I can review your lab reports.",
+        proposedPermissions: { records: true, vitals: true, medications: true },
+      }),
+    });
+    assert.equal(inviteRes.status, 201);
+    const inviteJson = await inviteRes.json();
+
+    const patAcceptRes = await fetch(`${baseUrl}/api/care/invitations/${inviteJson.invitation.id}/accept`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${patientToken}` },
       body: JSON.stringify({
-        doctorEmail: doctorUser.email,
-        permissions: { records: true, vitals: true, prescriptions: true },
+        permissions: { records: true, vitals: true, medications: true },
       }),
     });
-    assert.equal(shareRes.status, 200);
+    assert.equal(patAcceptRes.status, 200);
 
     // 4c. Doctor Patel fetches patient list
     const docPatientsRes = await fetch(`${baseUrl}/api/doctor/patients`, {

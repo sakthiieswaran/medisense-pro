@@ -19,7 +19,8 @@ STRICT CLINICAL & PRIVACY SAFETY RULES:
 4. Clearly distinguish recorded MediSense data observations (with dates and units) from general educational explanations of medical terms.
 5. For urgent, severe, or potentially life-threatening symptoms (e.g. chest pain, shortness of breath, sudden weakness/numbness, fainting, severe allergic reactions), advise seeking immediate emergency medical care (e.g., 911 / 112 / local emergency services).
 6. Recommend consulting a licensed doctor or pharmacist before clinical decisions or medication changes.
-7. Keep answers structured, concise, calm, and clear.`;
+7. Never invent a treating doctor or claim a clinician reviewed records unless documented in the context. If Connected doctors says "No doctor currently connected", say clearly that no doctor is currently connected.
+8. Keep answers structured, concise, calm, and clear.`;
 
 function toPlain(row) {
   return row ? { ...row } : null;
@@ -73,7 +74,7 @@ export function buildAuthorizedPatientContext(db, user, { targetPatientId = null
     const rel = toPlain(
       db.prepare(`
         SELECT * FROM doctor_patient_relationships
-        WHERE doctor_user_id = ? AND patient_user_id = ? AND status = 'active'
+        WHERE doctor_user_id = ? AND patient_user_id = ? AND status IN ('accepted', 'active')
       `).get(user.id, targetPatientId)
     );
     if (!rel) {
@@ -136,6 +137,33 @@ export function buildAuthorizedPatientContext(db, user, { targetPatientId = null
   }
 
   const lines = [`Patient first name: ${firstName}${kvPatient?.age ? `, age ${kvPatient.age}` : ""}`];
+
+  // Connected clinicians (strictly consented & active/accepted relationships only)
+  if (user.role === "patient") {
+    const connectedDocs = db
+      .prepare(`
+        SELECT u.name AS doctor_name, dp.specialty, dp.clinic, dp.credentials, dp.verified, dpr.consent_granted_at
+        FROM doctor_patient_relationships dpr
+        JOIN users u ON u.id = dpr.doctor_user_id
+        LEFT JOIN doctor_profiles dp ON dp.user_id = dpr.doctor_user_id
+        WHERE dpr.patient_user_id = ? AND dpr.status IN ('accepted', 'active')
+        ORDER BY dpr.created_at ASC
+      `)
+      .all(targetUserId)
+      .map(toPlain);
+
+    if (connectedDocs.length === 0) {
+      lines.push("Connected doctors: No doctor currently connected (do NOT name or assume a primary doctor).");
+    } else {
+      const formattedDocs = connectedDocs.map((d) => {
+        const meta = [d.specialty, d.verified && d.clinic ? d.clinic : null, d.verified && d.credentials ? d.credentials : null]
+          .filter(Boolean)
+          .join(", ");
+        return `${d.doctor_name}${meta ? ` (${meta})` : ""}`;
+      });
+      lines.push(`Connected clinicians (patient-consented): ${formattedDocs.join("; ")}`);
+    }
+  }
 
   // Medications & adherence
   if (permissions.medications) {

@@ -369,9 +369,38 @@ describe("Stream A, B, C Verification: Session Policy, Two-Step Email OTP & Idem
       const docPatients = await fetch(`${baseUrl}/api/doctor/patients`, {
         headers: { Authorization: `Bearer ${docLogin.token}` },
       }).then((r) => r.json());
-      assert.ok(docPatients.patients.length >= 2);
+      assert.ok(docPatients.patients.length >= 1);
       assert.ok(docPatients.patients.some((p) => p.patientName === "Alex Johnson"));
-      assert.ok(docPatients.patients.some((p) => p.patientName === "Elena Alvarez"));
+      assert.ok(
+        !docPatients.patients.some((p) => p.patientName === "Elena Alvarez"),
+        "Elena has not accepted Dr. Chen's invitation yet so must not appear on active roster"
+      );
+
+      const docInvites = await fetch(`${baseUrl}/api/doctor/invitations`, {
+        headers: { Authorization: `Bearer ${docLogin.token}` },
+      }).then((r) => r.json());
+      assert.ok(docInvites.invitations.some((i) => i.patientName === "Alex Johnson" && i.status === "accepted"));
+      assert.ok(docInvites.invitations.some((i) => i.patientName === "Elena Alvarez" && i.status === "pending"));
+
+      // Verify Elena Alvarez demo states via Patient Portal APIs: 0 connected doctors, pending + declined + expired + revoked invitations
+      const elenaLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "elena.demo@medisense.demo", password: "demo1234", expectedRole: "patient" }),
+      }).then((r) => r.json());
+      const elenaDocs = await fetch(`${baseUrl}/api/care/doctors`, {
+        headers: { Authorization: `Bearer ${elenaLogin.token}` },
+      }).then((r) => r.json());
+      assert.equal(elenaDocs.doctors.length, 0);
+      assert.equal(elenaDocs.history.length, 1);
+
+      const elenaInvites = await fetch(`${baseUrl}/api/care/invitations`, {
+        headers: { Authorization: `Bearer ${elenaLogin.token}` },
+      }).then((r) => r.json());
+      assert.ok(elenaInvites.invitations.some((i) => i.status === "pending"));
+      assert.ok(elenaInvites.invitations.some((i) => i.status === "declined"));
+      assert.ok(elenaInvites.invitations.some((i) => i.status === "expired"));
+      assert.ok(elenaInvites.invitations.some((i) => i.status === "revoked"));
 
       const docAvail = await fetch(`${baseUrl}/api/availability`, {
         headers: { Authorization: `Bearer ${docLogin.token}` },
@@ -382,7 +411,7 @@ describe("Stream A, B, C Verification: Session Policy, Two-Step Email OTP & Idem
       const docAppts = await fetch(`${baseUrl}/api/appointments`, {
         headers: { Authorization: `Bearer ${docLogin.token}` },
       }).then((r) => r.json());
-      assert.ok(docAppts.appointments.length >= 2);
+      assert.ok(docAppts.appointments.length >= 1);
 
       // 3. Verify Caregiver Demo (Priya Johnson) & Granular Permission Filtering
       const cgLogin = await fetch(`${baseUrl}/api/auth/login`, {
@@ -401,7 +430,6 @@ describe("Stream A, B, C Verification: Session Policy, Two-Step Email OTP & Idem
       assert.ok(alexCgView?.data?.records);
       assert.ok(alexCgView?.data?.nextVisit);
       assert.ok(elenaCgView?.data?.medications?.length >= 1);
-      assert.ok(elenaCgView?.data?.nextVisit);
       assert.equal(elenaCgView?.data?.records, undefined, "Elena records permission is disabled for caregiver Priya");
       assert.ok(
         (elenaCgView?.data?.healthRecords || []).every((hr) => hr.glucose === undefined),

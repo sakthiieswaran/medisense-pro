@@ -472,14 +472,14 @@ export function ConfirmButton({ onConfirm, icon: Icon, label, confirmLabel = "Co
       </motion.span>
     );
   }
-  if (variant === "text") {
+  if (variant === "text" || variant === "outline" || !Icon) {
     return (
-      <motion.button whileTap={{ scale: 0.96 }} onClick={() => setConfirming(true)} className={`text-[12.5px] font-medium px-3.5 py-2 rounded-full border focus:outline-none focus:ring-2 focus:ring-offset-1 ${className}`}
+      <motion.button type="button" whileTap={{ scale: 0.96 }} onClick={() => setConfirming(true)} className={`text-[12.5px] font-medium px-3.5 py-2 rounded-full border focus:outline-none focus:ring-2 focus:ring-offset-1 ${className}`}
         style={{ borderColor: COLORS.hair, color: COLORS.coral }}>{label}</motion.button>
     );
   }
   return (
-    <motion.button whileTap={{ scale: 0.9 }} onClick={() => setConfirming(true)} aria-label={label} title={label}
+    <motion.button type="button" whileTap={{ scale: 0.9 }} onClick={() => setConfirming(true)} aria-label={label} title={label}
       className="p-2 rounded-[10px] hover:bg-black/5 transition-colors focus:outline-none focus:ring-2 focus:ring-offset-1">
       <Icon size={14} color={COLORS.coral} />
     </motion.button>

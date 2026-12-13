@@ -77,7 +77,7 @@ describe("Deployment Infrastructure: Persistent DATA_DIR, Health Checks, Online 
       const healthJson = await healthRes.json();
       assert.equal(healthJson.ok, true);
       assert.equal(healthJson.dbHealthy, true);
-      assert.equal(healthJson.schemaVersion, 5);
+      assert.equal(healthJson.schemaVersion, 6);
       assert.equal(healthJson.persistentStorageConfigured, true);
       // Never leak filesystem paths or secrets in health endpoint
       assert.ok(!JSON.stringify(healthJson).includes(dataMount));
@@ -122,7 +122,7 @@ describe("Deployment Infrastructure: Persistent DATA_DIR, Health Checks, Online 
       const verified = verifyBackupRestore(snap3.backupPath);
       assert.equal(verified.ok, true);
       assert.equal(verified.integrity, "ok");
-      assert.equal(verified.schemaVersion, 5);
+      assert.equal(verified.schemaVersion, 6);
       assert.equal(verified.userCount, 1);
 
       // Simulate graceful shutdown & closed DB -> /api/health returns 503 cleanly

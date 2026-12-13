@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import { getConnectedDoctors, normalizeConnectedDoctor } from "../data/seed.js";
+import { fetchSharedDoctors } from "../apiStorage.js";
 import {
   Wifi, WifiOff, ShieldCheck, Download, Smartphone, Watch, Activity as ActivityIcon,
   Droplets, Gauge, ArrowRight, Bell, History, AlertTriangle, User, ChevronRight,
@@ -655,7 +657,16 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
     await updatePatient(patient.id, (p) => ({ ...p, notificationPrefs: { ...(p.notificationPrefs || prefs), [k]: !(p.notificationPrefs || prefs)[k] } }));
   };
   const current = patient.notificationPrefs || prefs;
-  const primaryDoctor = data.doctor || data.doctors?.[0];
+  const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  useEffect(() => {
+    setConnectedDoctors(getConnectedDoctors(patient));
+    if (!isAccountConnected()) return;
+    let active = true;
+    fetchSharedDoctors()
+      .then((res) => { if (active && Array.isArray(res?.doctors)) setConnectedDoctors(res.doctors.map(normalizeConnectedDoctor)); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [patient]);
 
   const [perm, setPerm] = useState(() => getNotificationPermission());
   const [pushBusy, setPushBusy] = useState(false);
@@ -820,12 +831,28 @@ export function SettingsPage({ data, setData, patient, updatePatient }) {
       {/* Account sync */}
       <AccountSyncCard data={data} setData={setData} />
 
-      {primaryDoctor && (
-        <SectionCard icon={User} title="Your Doctor">
-          <div className="text-[13.5px]">{primaryDoctor.name} · {primaryDoctor.specialty}</div>
-          <div className="text-[13px] mt-1" style={{ color: COLORS.inkSoft }}>{primaryDoctor.email}</div>
-        </SectionCard>
-      )}
+      <SectionCard icon={User} title={connectedDoctors.length > 1 ? "Connected Doctors" : "Connected Doctor"}>
+        {connectedDoctors.length === 0 ? (
+          <div className="text-[13px]" style={{ color: COLORS.inkSoft }}>
+            No doctor connected. Review invitations in <span className="font-medium" style={{ color: COLORS.ink }}>Care → Doctor Invitations</span> to grant access.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {connectedDoctors.map((doc) => (
+              <div key={doc.doctorId || doc.id || doc.name} className="text-[13px]">
+                <div className="text-[13.5px] font-medium">
+                  {doc.name}{doc.specialty ? ` · ${doc.specialty}` : ""}
+                </div>
+                {(doc.clinic || doc.credentials || doc.email) && (
+                  <div className="text-[12.5px] mt-0.5" style={{ color: COLORS.inkSoft }}>
+                    {[doc.clinic, doc.credentials, doc.email].filter(Boolean).join(" · ")}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </SectionCard>
     </div>
   );
 }
@@ -940,7 +967,7 @@ export function PrivacyCenter({ patient, updatePatient, data, onAccountDeleted }
       {/* Connected doctors & caregivers */}
       <SectionCard icon={ShieldCheck} title="Connected Doctors & Caregivers">
         {shares.length === 0 ? (
-          <p className="text-[13.5px]" style={{ color: COLORS.inkSoft }}>No one has shared access beyond your care team's default view.</p>
+          <p className="text-[13.5px]" style={{ color: COLORS.inkSoft }}>No doctor or caregiver currently has access to your health data.</p>
         ) : shares.map((s) => (
           <div key={s.id} className="flex items-center justify-between py-3 border-b last:border-0" style={{ borderColor: COLORS.hair }}>
             <div>

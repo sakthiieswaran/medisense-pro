@@ -120,11 +120,21 @@ describe("Security & Clinical API Repairs Verification", () => {
       }),
     });
 
-    await fetch(`${baseUrl}/api/care/share-doctor`, {
+    const inviteDocRes = await fetch(`${baseUrl}/api/doctor/invitations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${doctorToken}` },
+      body: JSON.stringify({
+        patientEmail: "pat1@repairs.test",
+        message: "Accept to connect with Dr. Carter",
+        proposedPermissions: { medications: true, vitals: true, glucose: true, records: true },
+      }),
+    });
+    const inviteDocBody = await inviteDocRes.json();
+
+    await fetch(`${baseUrl}/api/care/invitations/${inviteDocBody.invitation.id}/accept`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${patientToken}` },
       body: JSON.stringify({
-        doctorEmail: "dr.carter@repairs.test",
         permissions: { medications: true, vitals: true, glucose: true, records: true },
       }),
     });

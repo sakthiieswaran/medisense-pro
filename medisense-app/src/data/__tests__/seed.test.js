@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeAdherence, missedDaysCount, checkInteraction, todaysSchedule, buildSeedData } from "../seed.js";
+import { computeAdherence, missedDaysCount, checkInteraction, todaysSchedule, buildSeedData, emptyClinicData, getConnectedDoctors, normalizeConnectedDoctor } from "../seed.js";
 import { metricSeries, adherenceTimePattern } from "../healthRecords.js";
 import { todayISO, addDays } from "../../shared.jsx";
 
@@ -115,5 +115,41 @@ describe("buildSeedData", () => {
     expect(missedDaysCount(undefined)).toBe(0);
     expect(metricSeries(partial, "heartRate")).toEqual([]);
     expect(() => adherenceTimePattern(partial)).not.toThrow();
+  });
+
+  it("isolates demo doctor relationships to Alex Johnson while keeping Elena & Robert unconnected by default", () => {
+    const data = buildSeedData();
+    const alex = data.patients.find((p) => p.id === "p1");
+    const elena = data.patients.find((p) => p.id === "p2");
+    const robert = data.patients.find((p) => p.id === "p3");
+
+    expect(getConnectedDoctors(alex).some((d) => d.name === "Dr. Sarah Chen")).toBe(true);
+    expect(getConnectedDoctors(elena)).toEqual([]);
+    expect(getConnectedDoctors(robert)).toEqual([]);
+
+    const statuses = new Set((data.doctorInvitations || []).map((i) => i.status));
+    expect(statuses.has("accepted")).toBe(true);
+    expect(statuses.has("pending")).toBe(true);
+    expect(statuses.has("declined")).toBe(true);
+    expect(statuses.has("expired")).toBe(true);
+    expect(statuses.has("revoked")).toBe(true);
+  });
+
+  it("initializes emptyClinicData with zero default doctor assignment and normalizes connected doctors", () => {
+    const clean = emptyClinicData({ patients: [{ id: "u1", name: "New User", careTeam: [], healthShares: [] }] });
+    expect(clean.doctor).toBeNull();
+    expect(clean.doctors).toEqual([]);
+    expect(clean.doctorInvitations).toEqual([]);
+    expect(getConnectedDoctors(clean.patients[0])).toEqual([]);
+
+    const norm = normalizeConnectedDoctor({
+      doctorUserId: "d9",
+      doctorName: "Dr. Priya Nair",
+      specialty: "Cardiology",
+      verified: true,
+      status: "accepted",
+    });
+    expect(norm.name).toBe("Dr. Priya Nair");
+    expect(norm.doctorId).toBe("d9");
   });
 });

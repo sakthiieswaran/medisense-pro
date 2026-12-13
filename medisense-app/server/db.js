@@ -392,7 +392,139 @@ const MIGRATIONS = [
       CREATE INDEX IF NOT EXISTS idx_wellbeing_user_date ON mental_wellbeing_entries(user_id, entry_date DESC);
     `,
   },
+  {
+    version: 6,
+    name: "doctor_invitations_and_relationship_consent",
+    sql: `
+      CREATE TABLE IF NOT EXISTS doctor_invitations (
+        id TEXT PRIMARY KEY,
+        doctor_user_id TEXT NOT NULL,
+        patient_user_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined', 'cancelled', 'expired', 'revoked')),
+        message TEXT,
+        proposed_permissions_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        is_demo INTEGER NOT NULL DEFAULT 0,
+        responded_at TEXT,
+        cancelled_at TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (doctor_user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (patient_user_id) REFERENCES users(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_doc_inv_doctor ON doctor_invitations(doctor_user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_doc_inv_patient ON doctor_invitations(patient_user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_doc_inv_token ON doctor_invitations(token_hash);
+      CREATE INDEX IF NOT EXISTS idx_doc_inv_expires ON doctor_invitations(expires_at);
+    `,
+    run(db) {
+      const docCols = new Set(db.prepare("PRAGMA table_info(doctor_profiles)").all().map((c) => c.name));
+      if (!docCols.has("credentials")) {
+        db.exec("ALTER TABLE doctor_profiles ADD COLUMN credentials TEXT;");
+      }
+      if (!docCols.has("verified")) {
+        db.exec("ALTER TABLE doctor_profiles ADD COLUMN verified INTEGER NOT NULL DEFAULT 0;");
+      }
+
+      // Upgrade doctor_patient_relationships to support full relationship state machine & explicit consent metadata
+      db.exec(`
+        CREATE TABLE doctor_patient_relationships_v6 (
+          id TEXT PRIMARY KEY,
+          doctor_user_id TEXT NOT NULL,
+          patient_user_id TEXT NOT NULL,
+          invitation_id TEXT,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'active', 'declined', 'cancelled', 'expired', 'revoked')),
+          permissions_json TEXT NOT NULL,
+          is_demo INTEGER NOT NULL DEFAULT 0,
+          consent_granted_at TEXT,
+          consent_revoked_at TEXT,
+          consent_policy_version TEXT NOT NULL DEFAULT '1.0',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (doctor_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (patient_user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (invitation_id) REFERENCES doctor_invitations(id) ON DELETE SET NULL
+        );
+        INSERT INTO doctor_patient_relationships_v6
+          (id, doctor_user_id, patient_user_id, status, permissions_json, consent_granted_at, created_at, updated_at)
+        SELECT
+          id,
+          doctor_user_id,
+          patient_user_id,
+          CASE WHEN status = 'revoked' THEN 'revoked' ELSE 'accepted' END,
+          permissions_json,
+          CASE WHEN status = 'revoked' THEN NULL ELSE created_at END,
+          created_at,
+          updated_at
+        FROM doctor_patient_relationships;
+        DROP TABLE doctor_patient_relationships;
+        ALTER TABLE doctor_patient_relationships_v6 RENAME TO doctor_patient_relationships;
+        CREATE INDEX IF NOT EXISTS idx_doc_rel_doctor ON doctor_patient_relationships(doctor_user_id, status);
+        CREATE INDEX IF NOT EXISTS idx_doc_rel_patient ON doctor_patient_relationships(patient_user_id, status);
+      `);
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS relationship_permissions (
+          id TEXT PRIMARY KEY,
+          relationship_id TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          granted INTEGER NOT NULL DEFAULT 1,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (relationship_id) REFERENCES doctor_patient_relationships(id) ON DELETE CASCADE,
+          UNIQUE (relationship_id, scope)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rel_perm_rel ON relationship_permissions(relationship_id);
+
+        CREATE TABLE IF NOT EXISTS invitation_audit_events (
+          id TEXT PRIMARY KEY,
+          invitation_id TEXT,
+          relationship_id TEXT,
+          actor_user_id TEXT NOT NULL,
+          actor_role TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          previous_status TEXT,
+          new_status TEXT NOT NULL,
+          metadata_json TEXT,
+          ip_address TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (invitation_id) REFERENCES doctor_invitations(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_inv_audit_inv ON invitation_audit_events(invitation_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_inv_audit_rel ON invitation_audit_events(relationship_id, created_at);
+      `);
+
+      // Backfill normalized permission rows for any pre-existing relationships
+      const existingRels = db.prepare("SELECT id, permissions_json, updated_at FROM doctor_patient_relationships").all();
+      const insPerm = db.prepare(`
+        INSERT OR IGNORE INTO relationship_permissions (id, relationship_id, scope, granted, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+      for (const rel of existingRels) {
+        let perms = {};
+        try { perms = JSON.parse(rel.permissions_json || "{}"); } catch {}
+        for (const scope of ["medications", "vitals", "glucose", "activity", "sleep", "nutrition", "records"]) {
+          insPerm.run(crypto.randomUUID(), rel.id, scope, perms[scope] ? 1 : 0, rel.updated_at);
+        }
+      }
+    },
+  },
 ];
+
+export const RELATIONSHIP_SCOPES = ["medications", "vitals", "glucose", "activity", "sleep", "nutrition", "records"];
+
+export function syncRelationshipPermissionsTable(db, relationshipId, permissionsObj, timestamp = new Date().toISOString()) {
+  const upsert = db.prepare(`
+    INSERT INTO relationship_permissions (id, relationship_id, scope, granted, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(relationship_id, scope) DO UPDATE SET
+      granted=excluded.granted, updated_at=excluded.updated_at
+  `);
+  for (const scope of RELATIONSHIP_SCOPES) {
+    upsert.run(crypto.randomUUID(), relationshipId, scope, permissionsObj?.[scope] ? 1 : 0, timestamp);
+  }
+}
 
 function applyMigrations(db) {
   db.exec(`
@@ -518,23 +650,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       now
     );
 
-    if (state.doctor?.id) {
-      db.prepare(`
-        INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-        VALUES (?, NULL, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name=excluded.name, specialty=excluded.specialty, email=excluded.email, phone=excluded.phone
-      `).run(
-        String(state.doctor.id),
-        String(state.doctor.name || "Doctor"),
-        state.doctor.specialty || null,
-        state.doctor.email || null,
-        state.doctor.phone || null,
-        state.doctor.clinic || null,
-        now
-      );
-    }
-
+    // Never synthesize unverified doctor profiles from patient KV state.
     db.prepare("DELETE FROM medications WHERE user_id = ?").run(userId);
     db.prepare("DELETE FROM medication_schedules WHERE user_id = ?").run(userId);
     const insMed = db.prepare(`
@@ -654,8 +770,8 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       insAppt.run(
         `${userId}:next`,
         userId,
-        nv.doctorId || state.doctor?.id || null,
-        nv.doctorName || state.doctor?.name || null,
+        nv.doctorId || null,
+        nv.doctorName || null,
         String(nv.date || ""),
         String(nv.time || ""),
         nv.type || "Follow-up",
@@ -672,7 +788,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
         `${userId}:${ap.id || crypto.randomUUID()}`,
         userId,
         ap.doctorId || null,
-        ap.doctorName || state.doctor?.name || null,
+        ap.doctorName || null,
         String(ap.date || ""),
         String(ap.time || ""),
         ap.type || "Visit",
@@ -769,32 +885,7 @@ export function syncStateToRelationalTables(db, userId, stateJson) {
       }
     }
 
-    // Synchronize health shares granting doctor access
-    const docShares = primaryPatient.healthShares || [];
-    for (const s of docShares) {
-      if (s.granteeType === "doctor" && s.doctorId) {
-        const docProf = toPlain(
-          db.prepare("SELECT user_id FROM doctor_profiles WHERE id = ? OR user_id = ?").get(s.doctorId, s.doctorId)
-        );
-        const docUserId = docProf?.user_id || db.prepare("SELECT id FROM users WHERE id = ? AND role = 'doctor'").get(s.doctorId)?.id;
-        if (docUserId) {
-          const relId = `doc-rel-${docUserId}-${userId}`;
-          db.prepare(`
-            INSERT INTO doctor_patient_relationships (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
-            VALUES (?, ?, ?, 'active', ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              permissions_json=excluded.permissions_json, status='active', updated_at=excluded.updated_at
-          `).run(
-            relId,
-            docUserId,
-            userId,
-            JSON.stringify(s.categories || { medications: true, vitals: true, records: true }),
-            now,
-            now
-          );
-        }
-      }
-    }
+    // Doctor-patient relationships are managed strictly via consent-based invitations (never synthesized from KV payloads).
   });
 }
 

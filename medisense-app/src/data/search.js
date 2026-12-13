@@ -9,6 +9,8 @@ import { generateInsights } from "./healthRecords.js";
    the same patient record the rest of the app reads.
    ========================================================================= */
 
+import { getConnectedDoctors } from "./seed.js";
+
 function matches(q, ...fields) {
   const needle = q.toLowerCase();
   return fields.some((f) => f && String(f).toLowerCase().includes(needle));
@@ -63,15 +65,24 @@ export function searchAll(data, patient, query) {
   (patient.records?.immunizations || []).forEach((v) => matches(q, v.vaccine) && results.push({ id: "imm-" + v.id, group: "Records", title: v.vaccine, subtitle: `Immunization · ${v.date}`, nav: { tab: "records", params: {} } }));
   (patient.records?.procedures || []).forEach((p) => matches(q, p.name) && results.push({ id: "proc-" + p.id, group: "Records", title: p.name, subtitle: `Procedure · ${p.date}`, nav: { tab: "records", params: {} } }));
 
-  // Doctors / care team
-  if (matches(q, data.doctor.name, data.doctor.specialty)) {
-    results.push({ id: "doctor", group: "Care", title: data.doctor.name, subtitle: data.doctor.specialty, nav: { tab: "care", params: { section: "doctors" } } });
+  // Connected doctors / care team (never fall back to an unassigned default doctor)
+  const connectedDoctors = getConnectedDoctors(patient);
+  connectedDoctors.forEach((doc) => {
+    if (matches(q, doc.name, doc.specialty, doc.clinic)) {
+      results.push({ id: `doctor-${doc.doctorId || doc.id}`, group: "Care", title: doc.name, subtitle: doc.specialty || doc.role || "Connected clinician", nav: { tab: "care", params: { section: "doctors" } } });
+    }
+  });
+  if (matches(q, "invitation", "invitations", "doctor invite", "connect doctor")) {
+    results.push({ id: "doctor-invitations", group: "Care", title: "Doctor Invitations", subtitle: "Review clinician connection requests & consent", nav: { tab: "care", params: { section: "invitations" } } });
   }
-  (patient.careTeam || []).forEach((m) => matches(q, m.name, m.role) && results.push({ id: "team-" + m.id, group: "Care", title: m.name, subtitle: m.role, nav: { tab: "care", params: { section: "team" } } }));
+  (patient.careTeam || [])
+    .filter((m) => m.type !== "doctor" && (!m.status || m.status === "accepted" || m.status === "active"))
+    .forEach((m) => matches(q, m.name, m.role) && results.push({ id: "team-" + m.id, group: "Care", title: m.name, subtitle: m.role, nav: { tab: "care", params: { section: "team" } } }));
 
   // Appointments
   if (patient.nextVisit && matches(q, "appointment", "visit", patient.nextVisit.type)) {
-    results.push({ id: "appt", group: "Care", title: `${patient.nextVisit.type || "Visit"} — ${patient.nextVisit.date}`, subtitle: `${patient.nextVisit.time} with ${data.doctor.name}`, nav: { tab: "care", params: { section: "appointments" } } });
+    const apptDoc = patient.nextVisit.doctorName || connectedDoctors[0]?.name || "Connected clinician";
+    results.push({ id: "appt", group: "Care", title: `${patient.nextVisit.type || "Visit"} — ${patient.nextVisit.date}`, subtitle: `${patient.nextVisit.time} with ${apptDoc}`, nav: { tab: "care", params: { section: "appointments" } } });
   }
 
   // Insights

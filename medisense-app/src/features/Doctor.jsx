@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from "react";
-import { Users, AlertTriangle, ChevronRight, ChevronLeft, Plus, Pencil, Trash2, CalendarDays, ShieldCheck, Lock, Sparkles, TrendingUp, FileText, CheckCircle2 } from "lucide-react";
+import { Users, AlertTriangle, ChevronRight, ChevronLeft, Plus, Pencil, Trash2, CalendarDays, ShieldCheck, Lock, Sparkles, TrendingUp, FileText, CheckCircle2, Mail, Search, UserPlus, Clock, XCircle, Building2, Award } from "lucide-react";
 import { COLORS, Card, MotionCard, Heading, EmptyState, StatTile, Field, Select, ConfirmButton, ThemeToggle, SegmentedControl, useTheme, TrendPill,
   fmtDate, to12h, todayISO, toast, uid,
 } from "../shared.jsx";
@@ -22,6 +22,10 @@ import {
   createAvailabilitySlot,
   deleteAvailabilitySlot,
   isConnected,
+  searchPatientsForInvite,
+  sendDoctorInvitation,
+  fetchDoctorInvitations,
+  cancelDoctorInvitation,
 } from "../apiStorage.js";
 
 /* =========================================================================
@@ -29,50 +33,493 @@ import {
    Unchanged behavior from the original app, reorganized into this module.
    ========================================================================= */
 
-export function DoctorPatientsList({ data, onSelect }) {
+const DOCTOR_SCOPE_LABELS = [
+  { key: "medications", label: "Medications & Adherence" },
+  { key: "vitals", label: "Vitals (BP, HR, SpO₂, Temp)" },
+  { key: "glucose", label: "Blood Glucose" },
+  { key: "activity", label: "Activity & Workouts" },
+  { key: "sleep", label: "Sleep Tracking" },
+  { key: "nutrition", label: "Nutrition & Hydration" },
+  { key: "records", label: "Medical Records & Labs" },
+];
+
+const DOC_INVITE_STATUS_META = {
+  pending: { label: "Pending", bg: COLORS.warningSoft, fg: COLORS.amber },
+  accepted: { label: "Accepted", bg: COLORS.successSoft, fg: COLORS.success },
+  declined: { label: "Declined", bg: COLORS.dangerSoft, fg: COLORS.coral },
+  cancelled: { label: "Cancelled", bg: COLORS.surface2, fg: COLORS.inkSoft },
+  expired: { label: "Expired", bg: COLORS.surface2, fg: COLORS.inkFaint },
+  revoked: { label: "Revoked by patient", bg: COLORS.dangerSoft, fg: COLORS.coral },
+};
+
+function DoctorInviteWorkflow({ data, setData, onRefreshRoster }) {
+  const connected = isConnected();
+  const [query, setQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState("");
+  const [results, setResults] = useState(null);
+  const [selectedCandidate, setSelectedCandidate] = useState(null);
+  const [message, setMessage] = useState("");
+  const [expiresInDays, setExpiresInDays] = useState(7);
+  const [proposedPerms, setProposedPerms] = useState({
+    medications: true,
+    vitals: true,
+    glucose: true,
+    activity: false,
+    sleep: false,
+    nutrition: false,
+    records: true,
+  });
+  const [sending, setSending] = useState(false);
+
+  const [invitations, setInvitations] = useState([]);
+  const [loadingInvites, setLoadingInvites] = useState(connected);
+  const [cancellingId, setCancellingId] = useState(null);
+
+  const loadInvitations = async () => {
+    if (!connected) {
+      const docId = data?.doctor?.id || "doc1";
+      const localList = (data?.doctorInvitations || []).filter(
+        (inv) => !inv.doctorId || inv.doctorId === docId
+      );
+      setInvitations(localList);
+      setLoadingInvites(false);
+      return;
+    }
+    setLoadingInvites(true);
+    try {
+      const res = await fetchDoctorInvitations();
+      setInvitations(Array.isArray(res?.invitations) ? res.invitations : []);
+    } catch {
+      setInvitations([]);
+    } finally {
+      setLoadingInvites(false);
+    }
+  };
+
+  useEffect(() => {
+    loadInvitations();
+  }, [connected, data?.doctorInvitations, data?.doctor?.id]);
+
+  const handleSearch = async (e) => {
+    e?.preventDefault();
+    const q = query.trim();
+    if (q.length < 3) {
+      setSearchError("Enter an exact verified email address or patient reference ID.");
+      return;
+    }
+    setSearching(true);
+    setSearchError("");
+    setSelectedCandidate(null);
+    try {
+      if (connected) {
+        const res = await searchPatientsForInvite(q);
+        setResults(Array.isArray(res?.results) ? res.results : []);
+      } else {
+        const docId = data?.doctor?.id || "doc1";
+        const ql = q.toLowerCase();
+        const matches = (data?.patients || [])
+          .filter((p) => (p.email || "").toLowerCase() === ql || p.id === q)
+          .map((p) => {
+            const relActive = (p.careTeam || []).some(
+              (m) => m.type === "doctor" && m.doctorId === docId && (!m.status || m.status === "accepted" || m.status === "active")
+            );
+            const pend = (data?.doctorInvitations || []).find(
+              (inv) => inv.patientId === p.id && inv.doctorId === docId && inv.status === "pending" && (!inv.expiresAt || inv.expiresAt >= todayISO())
+            );
+            return {
+              patientRef: p.id,
+              displayName: p.name,
+              maskedEmail: p.email ? p.email.replace(/^(.{1,2})[^@]*(@.*)$/, "$1***$2") : "—",
+              emailVerified: Boolean(p.email),
+              relationshipStatus: relActive ? "accepted" : pend ? "pending" : "none",
+              pendingInvitationExpiresAt: pend?.expiresAt || null,
+            };
+          });
+        setResults(matches);
+      }
+    } catch (err) {
+      setSearchError(err.message || "Search failed.");
+      setResults([]);
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleSendInvite = async () => {
+    if (!selectedCandidate) return;
+    if (!Object.values(proposedPerms).some(Boolean)) {
+      toast("Select at least one proposed health scope.", "warning");
+      return;
+    }
+    setSending(true);
+    try {
+      if (connected) {
+        await sendDoctorInvitation({
+          patientRef: selectedCandidate.patientRef,
+          message: message.trim() || undefined,
+          expiresInDays: Number(expiresInDays) || 7,
+          proposedPermissions: proposedPerms,
+        });
+        await loadInvitations();
+      } else {
+        const doc = data?.doctor || { id: "doc1", name: "Clinician", specialty: "General Medicine" };
+        const newInv = {
+          id: uid(),
+          patientId: selectedCandidate.patientRef,
+          patientName: selectedCandidate.displayName,
+          patientEmail: selectedCandidate.maskedEmail,
+          doctorId: doc.id,
+          doctorName: doc.name,
+          specialty: doc.specialty,
+          clinic: doc.clinic || "",
+          credentials: doc.credentials || "",
+          verified: Boolean(doc.verified),
+          status: "pending",
+          message: message.trim(),
+          proposedPermissions: proposedPerms,
+          createdAt: todayISO(),
+          expiresAt: new Date(Date.now() + (Number(expiresInDays) || 7) * 86400000).toISOString().slice(0, 10),
+          respondedAt: null,
+          isDemo: false,
+        };
+        await setData({
+          ...data,
+          doctorInvitations: [newInv, ...(data?.doctorInvitations || [])],
+        });
+      }
+      toast(`Invitation sent to ${selectedCandidate.displayName}`, "success");
+      setSelectedCandidate(null);
+      setMessage("");
+      setQuery("");
+      setResults(null);
+    } catch (err) {
+      toast(err.message || "Could not send invitation.", "warning");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleCancel = async (inv) => {
+    setCancellingId(inv.id);
+    try {
+      if (connected) {
+        await cancelDoctorInvitation(inv.id);
+        await loadInvitations();
+      } else {
+        const nextList = (data?.doctorInvitations || []).map((x) =>
+          x.id === inv.id ? { ...x, status: "cancelled", cancelledAt: todayISO() } : x
+        );
+        await setData({ ...data, doctorInvitations: nextList });
+      }
+      onRefreshRoster?.();
+      toast("Invitation cancelled", "info");
+    } catch (err) {
+      toast(err.message || "Could not cancel invitation.", "warning");
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
+  const effectiveStatus = (inv) =>
+    inv.status === "pending" && inv.expiresAt && String(inv.expiresAt).slice(0, 10) < todayISO()
+      ? "expired"
+      : inv.status;
+
+  const pending = invitations.filter((inv) => effectiveStatus(inv) === "pending");
+  const history = invitations.filter((inv) => effectiveStatus(inv) !== "pending");
+
+  return (
+    <div className="space-y-6">
+      <Card className="p-5 space-y-4">
+        <div>
+          <div className="font-semibold text-[16px] flex items-center gap-2">
+            <UserPlus size={17} color={COLORS.primary} /> Send Patient Connection Invitation
+          </div>
+          <p className="text-[12.5px] mt-1" style={{ color: COLORS.inkSoft }}>
+            Search by exact verified patient email or reference ID. Patients must explicitly accept your invitation and choose permitted categories before clinical records become visible.
+          </p>
+        </div>
+
+        <form onSubmit={handleSearch} className="flex flex-wrap gap-2.5">
+          <div className="flex-1 min-w-[220px]">
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Patient email (e.g. elena@medisense.demo) or ID"
+              className="w-full px-3.5 py-2.5 rounded-[12px] border text-[13.5px] outline-none"
+              style={{ borderColor: COLORS.hair, background: COLORS.card, color: COLORS.ink }}
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={searching}
+            className="inline-flex items-center gap-1.5 text-[13px] font-semibold px-4 py-2.5 rounded-[12px] text-white disabled:opacity-50"
+            style={{ background: COLORS.primary }}
+          >
+            <Search size={14} /> {searching ? "Searching…" : "Find patient"}
+          </button>
+        </form>
+
+        {searchError && (
+          <div className="text-[12.5px]" style={{ color: COLORS.coral }}>{searchError}</div>
+        )}
+
+        {results !== null && (
+          <div className="space-y-2.5">
+            {results.length === 0 ? (
+              <div className="text-[13px] p-3.5 rounded-[12px]" style={{ background: COLORS.surface2, color: COLORS.inkSoft }}>
+                No matching patient account found for that exact identifier.
+              </div>
+            ) : (
+              results.map((cand) => {
+                const blocked = cand.relationshipStatus === "accepted" || cand.relationshipStatus === "active" || cand.relationshipStatus === "pending";
+                const isSelected = selectedCandidate?.patientRef === cand.patientRef;
+                return (
+                  <div
+                    key={cand.patientRef}
+                    className="p-3.5 rounded-[12px] border flex flex-wrap items-center justify-between gap-3"
+                    style={{ borderColor: isSelected ? COLORS.primary : COLORS.hair, background: isSelected ? COLORS.primarySoft : COLORS.surface2 }}
+                  >
+                    <div>
+                      <div className="font-semibold text-[14px] flex flex-wrap items-center gap-2">
+                        <span>{cand.displayName}</span>
+                        {cand.emailVerified && (
+                          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full" style={{ background: COLORS.successSoft, color: COLORS.success }}>
+                            Verified identifier
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[12px] mt-0.5" style={{ color: COLORS.inkSoft }}>
+                        {cand.maskedEmail}
+                        {cand.relationshipStatus === "accepted" || cand.relationshipStatus === "active"
+                          ? " · Already connected"
+                          : cand.relationshipStatus === "pending"
+                          ? ` · Pending invitation until ${String(cand.pendingInvitationExpiresAt || "").slice(0, 10)}`
+                          : " · Eligible to invite"}
+                      </div>
+                    </div>
+                    {!blocked && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCandidate(isSelected ? null : cand)}
+                        className="text-[12.5px] font-semibold px-3.5 py-1.5 rounded-[10px] text-white"
+                        style={{ background: COLORS.primary }}
+                      >
+                        {isSelected ? "Selected" : "Prepare invitation"}
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {selectedCandidate && (
+          <div className="p-4 rounded-[14px] border space-y-3" style={{ borderColor: COLORS.primary, background: COLORS.card }}>
+            <div className="text-[13.5px] font-semibold">
+              Compose invitation for {selectedCandidate.displayName} ({selectedCandidate.maskedEmail})
+            </div>
+            <div>
+              <label className="block text-[12px] font-medium mb-1" style={{ color: COLORS.inkSoft }}>Optional personal message</label>
+              <textarea
+                rows={2}
+                maxLength={500}
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="Explain why you are requesting access (e.g. follow-up lab review)..."
+                className="w-full px-3 py-2 rounded-[10px] border text-[13px] outline-none"
+                style={{ borderColor: COLORS.hair, background: COLORS.surface2, color: COLORS.ink }}
+              />
+            </div>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[12px] font-medium mb-1" style={{ color: COLORS.inkSoft }}>Invitation validity</label>
+                <select
+                  value={expiresInDays}
+                  onChange={(e) => setExpiresInDays(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-[10px] border text-[13px]"
+                  style={{ borderColor: COLORS.hair, background: COLORS.card, color: COLORS.ink }}
+                >
+                  <option value={3}>3 days</option>
+                  <option value={7}>7 days (Recommended)</option>
+                  <option value={14}>14 days</option>
+                  <option value={30}>30 days</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <div className="text-[12px] font-medium mb-1.5" style={{ color: COLORS.inkSoft }}>
+                Proposed data scopes (patient can customize before accepting)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {DOCTOR_SCOPE_LABELS.map((sc) => (
+                  <label key={sc.key} className="flex items-center gap-2 text-[12.5px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(proposedPerms[sc.key])}
+                      onChange={() => setProposedPerms((p) => ({ ...p, [sc.key]: !p[sc.key] }))}
+                      className="rounded accent-teal-600"
+                    />
+                    <span>{sc.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                disabled={sending}
+                onClick={handleSendInvite}
+                className="text-[13px] font-semibold px-4 py-2 rounded-[10px] text-white disabled:opacity-50"
+                style={{ background: COLORS.primary }}
+              >
+                {sending ? "Sending…" : "Send invitation"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedCandidate(null)}
+                className="text-[13px] font-medium px-3 py-2 rounded-[10px] border"
+                style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </Card>
+
+      <div>
+        <div className="font-semibold text-[15px] mb-2.5">Pending invitations ({pending.length})</div>
+        {loadingInvites ? (
+          <Card className="p-4 text-[13px]" style={{ color: COLORS.inkSoft }}>Loading invitations…</Card>
+        ) : pending.length === 0 ? (
+          <EmptyState icon={Mail} title="No pending invitations" body="Invitations awaiting patient review will appear here with expiration dates." />
+        ) : (
+          <div className="space-y-2.5">
+            {pending.map((inv) => (
+              <Card key={inv.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-medium text-[14.5px] flex flex-wrap items-center gap-2">
+                    <span>{inv.patientName}</span>
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full" style={{ background: COLORS.warningSoft, color: COLORS.amber }}>
+                      Pending
+                    </span>
+                  </div>
+                  <div className="text-[12px] mt-0.5" style={{ color: COLORS.inkSoft }}>
+                    {inv.patientEmail} · Sent {String(inv.createdAt || "").slice(0, 10) || "—"} · Expires {String(inv.expiresAt || "").slice(0, 10) || "—"}
+                  </div>
+                  {inv.message && (
+                    <div className="text-[12px] mt-1 italic" style={{ color: COLORS.inkSoft }}>&ldquo;{inv.message}&rdquo;</div>
+                  )}
+                </div>
+                <ConfirmButton
+                  onConfirm={() => handleCancel(inv)}
+                  label={cancellingId === inv.id ? "Cancelling…" : "Cancel invitation"}
+                  confirmLabel="Confirm cancel"
+                  variant="text"
+                />
+              </Card>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {history.length > 0 && (
+        <div>
+          <div className="font-semibold text-[15px] mb-2.5">Invitation & consent history ({history.length})</div>
+          <div className="space-y-2">
+            {history.map((inv) => {
+              const st = effectiveStatus(inv);
+              const meta = DOC_INVITE_STATUS_META[st] || DOC_INVITE_STATUS_META.expired;
+              return (
+                <Card key={inv.id} className="p-4 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[14px] font-medium">{inv.patientName}</div>
+                    <div className="text-[12px]" style={{ color: COLORS.inkSoft }}>
+                      {inv.patientEmail} · Sent {String(inv.createdAt || "").slice(0, 10) || "—"}
+                      {inv.respondedAt ? ` · Responded ${String(inv.respondedAt).slice(0, 10)}` : ""}
+                      {inv.revokedAt ? ` · Revoked ${String(inv.revokedAt).slice(0, 10)}` : ""}
+                      {inv.cancelledAt ? ` · Cancelled ${String(inv.cancelledAt).slice(0, 10)}` : ""}
+                      {st === "expired" && inv.expiresAt ? ` · Expired ${String(inv.expiresAt).slice(0, 10)}` : ""}
+                    </div>
+                  </div>
+                  <span className="text-[11.5px] font-medium px-2.5 py-0.5 rounded-full" style={{ background: meta.bg, color: meta.fg }}>
+                    {meta.label}
+                  </span>
+                </Card>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DoctorPatientsList({ data, setData, onSelect }) {
+  const [tab, setTab] = useState("patients");
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState("attention");
   const [serverPatients, setServerPatients] = useState(null);
   const [loading, setLoading] = useState(false);
 
+  const loadPatients = () => {
+    if (!isConnected()) return;
+    setLoading(true);
+    fetchDoctorPatients()
+      .then((res) => {
+        if (Array.isArray(res?.patients)) {
+          const mapped = res.patients.map((sp) => ({
+            id: sp.patientUserId || sp.relationshipId,
+            patientUserId: sp.patientUserId,
+            name: sp.patientName || "Patient",
+            age: sp.data?.age || "—",
+            conditions: sp.conditions || sp.data?.conditions || "Under clinical care",
+            medications: sp.data?.medications || [],
+            logs: sp.data?.logs || [],
+            healthRecords: sp.data?.healthRecords || [],
+            messages: sp.data?.messages || [],
+            notifications: sp.data?.notifications || [],
+            nextVisit: sp.data?.nextVisit || null,
+            appointmentHistory: sp.data?.appointmentHistory || [],
+            records: sp.data?.records || {},
+            allergies: sp.data?.allergies || "",
+            healthShares: [
+              {
+                doctorId: data?.doctor?.id || "self",
+                categories: sp.permissions || {},
+                ongoing: true,
+              },
+            ],
+          }));
+          setServerPatients(mapped);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  };
+
   useEffect(() => {
-    if (isConnected()) {
-      setLoading(true);
-      fetchDoctorPatients()
-        .then((res) => {
-          if (Array.isArray(res?.patients)) {
-            const mapped = res.patients.map((sp) => ({
-              id: sp.patientUserId || sp.relationshipId,
-              patientUserId: sp.patientUserId,
-              name: sp.patientName || "Patient",
-              age: sp.data?.age || "—",
-              conditions: sp.conditions || sp.data?.conditions || "Under clinical care",
-              medications: sp.data?.medications || [],
-              logs: sp.data?.logs || [],
-              healthRecords: sp.data?.healthRecords || [],
-              messages: sp.data?.messages || [],
-              notifications: sp.data?.notifications || [],
-              nextVisit: sp.data?.nextVisit || null,
-              appointmentHistory: sp.data?.appointmentHistory || [],
-              records: sp.data?.records || {},
-              allergies: sp.data?.allergies || "",
-              healthShares: [
-                {
-                  doctorId: data?.doctor?.id || "self",
-                  categories: sp.permissions || {},
-                  ongoing: true,
-                },
-              ],
-            }));
-            setServerPatients(mapped);
-          }
-        })
-        .catch(() => {})
-        .finally(() => setLoading(false));
-    }
+    loadPatients();
   }, [data?.doctor?.id]);
 
-  const patientList = serverPatients || data.patients;
+  const offlineConsentedPatients = useMemo(() => {
+    const docId = data?.doctor?.id || "doc1";
+    return (data?.patients || []).filter((p) => {
+      const hasAcceptedTeam = (p.careTeam || []).some(
+        (m) => m.type === "doctor" && m.doctorId === docId && (!m.status || m.status === "accepted" || m.status === "active")
+      );
+      const hasAcceptedShare = (p.healthShares || []).some(
+        (s) => s.granteeType === "doctor" && s.doctorId === docId && (!s.status || s.status === "accepted" || s.status === "active")
+      );
+      return hasAcceptedTeam || hasAcceptedShare;
+    });
+  }, [data?.patients, data?.doctor?.id]);
+
+  const patientList = serverPatients || offlineConsentedPatients;
 
   const visible = useMemo(() => {
     let list = patientList.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()) || (p.conditions || "").toLowerCase().includes(search.toLowerCase()));
@@ -89,58 +536,101 @@ export function DoctorPatientsList({ data, onSelect }) {
 
   return (
     <div>
-      <Heading size={26} className="mb-1">Patients</Heading>
-      <p className="text-[14px] mb-5" style={{ color: COLORS.inkSoft }}>
-        {patientList.length} patients under your care. {loading && <span className="text-[12px] text-primary">Refreshing from clinic server…</span>}
+      <Heading size={26} className="mb-1">Doctor Portal</Heading>
+      <p className="text-[14px] mb-4" style={{ color: COLORS.inkSoft }}>
+        {patientList.length} accepted patient{patientList.length === 1 ? "" : "s"} under your care. {loading && <span className="text-[12px] text-primary">Refreshing from clinic server…</span>}
       </p>
 
-      <div className="flex flex-wrap gap-3 mb-5">
-        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by name or condition…"
-          className="w-full sm:w-auto sm:flex-1 sm:min-w-[200px] px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
-          style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }} />
-        <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}
-          className="w-full sm:w-auto px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
-          style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }}>
-          <option value="attention">Sort: Needs attention first</option>
-          <option value="name">Sort: Name (A–Z)</option>
-          <option value="visit">Sort: Next visit</option>
-        </select>
+      <div className="flex gap-1.5 overflow-x-auto pb-2 mb-5">
+        <button
+          type="button"
+          onClick={() => setTab("patients")}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[13px] font-medium flex-shrink-0"
+          style={{ background: tab === "patients" ? COLORS.primary : COLORS.surface2, color: tab === "patients" ? "white" : COLORS.inkSoft }}
+        >
+          <Users size={14} /> Accepted Patients ({patientList.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab("invitations")}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[10px] text-[13px] font-medium flex-shrink-0"
+          style={{ background: tab === "invitations" ? COLORS.primary : COLORS.surface2, color: tab === "invitations" ? "white" : COLORS.inkSoft }}
+        >
+          <UserPlus size={14} /> Invite Patient & History
+        </button>
       </div>
 
-      {visible.length === 0 && <Card className="p-5"><EmptyState icon={Users} title="No patients match" body="Try a different search term." /></Card>}
+      {tab === "invitations" ? (
+        <DoctorInviteWorkflow data={data} setData={setData} onRefreshRoster={loadPatients} />
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-3 mb-5">
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search by name or condition…"
+              className="w-full sm:w-auto sm:flex-1 sm:min-w-[200px] px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
+              style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }} />
+            <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}
+              className="w-full sm:w-auto px-3 py-2.5 rounded-[14px] text-[13.5px] border outline-none focus:ring-2 focus:ring-offset-1"
+              style={{ borderColor: COLORS.hair, "--tw-ring-color": COLORS.primary }}>
+              <option value="attention">Sort: Needs attention first</option>
+              <option value="name">Sort: Name (A–Z)</option>
+              <option value="visit">Sort: Next visit</option>
+            </select>
+          </div>
 
-      <div className="grid md:grid-cols-2 gap-4">
-        {visible.map((p) => {
-          const adherence = computeAdherence(p.logs, 7);
-          const activeMeds = p.medications.filter((m) => m.active).length;
-          const missedDays = missedDaysCount(p.logs, 30);
-          const unreadMsgs = unreadCount(p.messages, "doctor");
-          return (
-            <MotionCard key={p.id} onClick={() => onSelect(p.id)} className="p-5">
-              <div className="flex items-start justify-between">
-                <div>
-                  <div className="font-semibold text-[16px]">{p.name}</div>
-                  <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>Age {p.age} · {p.conditions}</div>
-                </div>
-                <div className="flex flex-col items-end gap-1">
-                  {missedDays >= 3 && <span className="text-[11px] font-medium px-2 py-1 rounded-full inline-flex items-center gap-1" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}><AlertTriangle size={11} /> Needs attention</span>}
-                  {unreadMsgs > 0 && <span className="text-[11px] font-medium px-2 py-1 rounded-full" style={{ background: COLORS.infoSoft, color: COLORS.info }}>{unreadMsgs} new message{unreadMsgs > 1 ? "s" : ""}</span>}
-                </div>
-              </div>
-              <div className="grid grid-cols-3 gap-2 mt-4">
-                <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Adherence (7d)</div><div className="text-[16px] font-semibold" style={{ color: adherence < 75 ? COLORS.coral : COLORS.ink }}>{adherence}%</div></div>
-                <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Active meds</div><div className="text-[16px] font-semibold">{activeMeds}</div></div>
-                <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Next visit</div><div className="text-[13px] font-medium mt-0.5">{p.nextVisit ? fmtDate(p.nextVisit.date) : "—"}</div></div>
-              </div>
-              <button onClick={(e) => { e.stopPropagation(); onSelect(p.id); }}
-                className="w-full mt-4 text-[13px] font-medium px-3.5 py-2.5 rounded-full border inline-flex items-center justify-center gap-1.5 hover:bg-black/5 focus:outline-none focus:ring-2 focus:ring-offset-1"
-                style={{ borderColor: COLORS.hair, color: COLORS.primaryDark, "--tw-ring-color": COLORS.primary }}>
-                View patient <ChevronRight size={14} />
-              </button>
-            </MotionCard>
-          );
-        })}
-      </div>
+          {visible.length === 0 && (
+            <Card className="p-6 text-center space-y-3">
+              <EmptyState
+                icon={Users}
+                title={patientList.length === 0 ? "No accepted patients yet" : "No patients match"}
+                body={patientList.length === 0 ? "Patients only appear here after they accept an invitation from you." : "Try a different search term."}
+              />
+              {patientList.length === 0 && (
+                <button
+                  type="button"
+                  onClick={() => setTab("invitations")}
+                  className="text-[13px] font-semibold px-4 py-2 rounded-[10px] text-white"
+                  style={{ background: COLORS.primary }}
+                >
+                  Invite a patient
+                </button>
+              )}
+            </Card>
+          )}
+
+          <div className="grid md:grid-cols-2 gap-4">
+            {visible.map((p) => {
+              const adherence = computeAdherence(p.logs, 7);
+              const activeMeds = p.medications.filter((m) => m.active).length;
+              const missedDays = missedDaysCount(p.logs, 30);
+              const unreadMsgs = unreadCount(p.messages, "doctor");
+              return (
+                <MotionCard key={p.id} onClick={() => onSelect(p.id)} className="p-5">
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <div className="font-semibold text-[16px]">{p.name}</div>
+                      <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>Age {p.age} · {p.conditions}</div>
+                    </div>
+                    <div className="flex flex-col items-end gap-1">
+                      {missedDays >= 3 && <span className="text-[11px] font-medium px-2 py-1 rounded-full inline-flex items-center gap-1" style={{ background: COLORS.dangerSoft, color: COLORS.coral }}><AlertTriangle size={11} /> Needs attention</span>}
+                      {unreadMsgs > 0 && <span className="text-[11px] font-medium px-2 py-1 rounded-full" style={{ background: COLORS.infoSoft, color: COLORS.info }}>{unreadMsgs} new message{unreadMsgs > 1 ? "s" : ""}</span>}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 mt-4">
+                    <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Adherence (7d)</div><div className="text-[16px] font-semibold" style={{ color: adherence < 75 ? COLORS.coral : COLORS.ink }}>{adherence}%</div></div>
+                    <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Active meds</div><div className="text-[16px] font-semibold">{activeMeds}</div></div>
+                    <div><div className="text-[11.5px]" style={{ color: COLORS.inkSoft }}>Next visit</div><div className="text-[13px] font-medium mt-0.5">{p.nextVisit ? fmtDate(p.nextVisit.date) : "—"}</div></div>
+                  </div>
+                  <button onClick={(e) => { e.stopPropagation(); onSelect(p.id); }}
+                    className="w-full mt-4 text-[13px] font-medium px-3.5 py-2.5 rounded-full border inline-flex items-center justify-center gap-1.5 hover:bg-black/5 focus:outline-none focus:ring-2 focus:ring-offset-1"
+                    style={{ borderColor: COLORS.hair, color: COLORS.primaryDark, "--tw-ring-color": COLORS.primary }}>
+                    View patient <ChevronRight size={14} />
+                  </button>
+                </MotionCard>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -513,7 +1003,7 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
   const saveVisit = async () => {
     await updatePatient(patient.id, (p) => ({
       ...p,
-      nextVisit: visitDate && visitTime ? { date: visitDate, time: visitTime, doctorId: data.doctor.id, type: visitType } : null,
+      nextVisit: visitDate && visitTime ? { date: visitDate, time: visitTime, doctorId: data?.doctor?.id || "self", doctorName: data?.doctor?.name || "Clinician", type: visitType } : null,
     }));
     toast(visitDate && visitTime ? `Next visit set for ${fmtDate(visitDate)}` : "Visit date cleared");
   };
@@ -536,7 +1026,7 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
       id: uid(),
       date: visitDate || todayISO(),
       time: visitTime || "10:00",
-      doctorName: data.doctor.name,
+      doctorName: data?.doctor?.name || "Clinician",
       type: visitType || "Follow-up",
       status: "Completed",
       notes: noteText,
@@ -567,11 +1057,11 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
         <StatTile label="Missed days (30d)" value={missedDaysCount(patient.logs, 30)} accent={missedDaysCount(patient.logs, 30) ? COLORS.amber : undefined} />
       </div>
 
-      <SharedAccessPanel patient={patient} doctorId={data.doctor.id} />
-      <AuthorizedVitalsPanel patient={patient} doctorId={data.doctor.id} />
-      <AuthorizedTrendsPanel patient={patient} doctorId={data.doctor.id} />
-      <AuthorizedInsightsPanel patient={patient} doctorId={data.doctor.id} />
-      <AuthorizedRecordsPanel patient={patient} doctorId={data.doctor.id} />
+      <SharedAccessPanel patient={patient} doctorId={data?.doctor?.id || "self"} />
+      <AuthorizedVitalsPanel patient={patient} doctorId={data?.doctor?.id || "self"} />
+      <AuthorizedTrendsPanel patient={patient} doctorId={data?.doctor?.id || "self"} />
+      <AuthorizedInsightsPanel patient={patient} doctorId={data?.doctor?.id || "self"} />
+      <AuthorizedRecordsPanel patient={patient} doctorId={data?.doctor?.id || "self"} />
 
       <div className="mb-6">
         <MessageThread patient={patient} updatePatient={updatePatient} viewerSender="doctor" otherName={patient.name} otherSubtitle={`Age ${patient.age} · ${patient.conditions}`} />
@@ -767,7 +1257,8 @@ export function DoctorAvailability({ data, setData }) {
 }
 
 export function DoctorProfile({ data, setData }) {
-  const [form, setForm] = useState(data.doctor);
+  const doc = data?.doctor || { id: "self", name: "", specialty: "", clinic: "", credentials: "", email: "", phone: "" };
+  const [form, setForm] = useState(doc);
   const { textSize, setTextSize, contrast, setContrast } = useTheme();
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
 
@@ -802,7 +1293,9 @@ export function DoctorProfile({ data, setData }) {
       <Card className="p-5 max-w-2xl mb-5">
         <div className="grid md:grid-cols-2 gap-3">
           <Field label="Name" value={form.name} onChange={set("name")} />
-          <Field label="Specialty" value={form.specialty} onChange={set("specialty")} />
+          <Field label="Specialty" value={form.specialty || ""} onChange={set("specialty")} placeholder="Internal Medicine & Endocrinology" />
+          <Field label="Clinic / Hospital" value={form.clinic || ""} onChange={set("clinic")} placeholder="MediSense Clinic — Suite 4B" />
+          <Field label="Professional Credentials" value={form.credentials || ""} onChange={set("credentials")} placeholder="MD, FACP" />
           <Field label="Email" value={form.email} onChange={set("email")} />
           <Field label="Phone" value={form.phone} onChange={set("phone")} />
         </div>

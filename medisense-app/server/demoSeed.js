@@ -7,8 +7,9 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
-import { runTransaction, syncStateToRelationalTables } from "./db.js";
+import { runTransaction, syncStateToRelationalTables, syncRelationshipPermissionsTable } from "./db.js";
 
 function toLocalISO(d) {
   const y = d.getFullYear();
@@ -258,6 +259,9 @@ export function buildDemoStatesAndSlots(today = toLocalISO(new Date())) {
       email: "dr.chen@medisense.demo",
       phone: "+1 555-0188",
       clinic: "MediSense Clinic — Suite 4B",
+      credentials: "MD, FACP · Board-Certified Endocrinology",
+      verified: true,
+      isDemo: true,
     },
     {
       id: "doc2",
@@ -267,28 +271,29 @@ export function buildDemoStatesAndSlots(today = toLocalISO(new Date())) {
       email: "dr.rao@medisense.demo",
       phone: "+1 555-0194",
       clinic: "MediSense Heart & Vascular Center",
+      credentials: "MD, FACC · Non-Invasive Cardiology",
+      verified: true,
+      isDemo: true,
     },
   ];
 
   const weekdays = upcomingWeekdayDates(today, 8);
   const alexVisitSlotId = "demo-slot-chen-0-1";
-  const elenaVisitSlotId = "demo-slot-chen-2-0";
 
   const availabilityRows = [];
   weekdays.forEach((date, dayIdx) => {
     ["09:30", "11:00", "15:00"].forEach((time, tIdx) => {
       const id = `demo-slot-chen-${dayIdx}-${tIdx}`;
       const isAlex = id === alexVisitSlotId;
-      const isElena = id === elenaVisitSlotId;
       availabilityRows.push({
         id,
         doctorUserId: "demo-doctor-chen",
         doctorProfileId: "doc1",
         date,
         time,
-        booked: isAlex || isElena ? 1 : 0,
-        patientUserId: isAlex ? "demo-patient-alex" : isElena ? "demo-patient-elena" : null,
-        appointmentId: isAlex ? "demo-patient-alex:next" : isElena ? "demo-patient-elena:next" : null,
+        booked: isAlex ? 1 : 0,
+        patientUserId: isAlex ? "demo-patient-alex" : null,
+        appointmentId: isAlex ? "demo-patient-alex:next" : null,
       });
     });
     if (dayIdx < 4) {
@@ -655,12 +660,14 @@ export function buildDemoStatesAndSlots(today = toLocalISO(new Date())) {
   const elenaLogs = makeDeterministicLogs("elena", elenaMeds, today, 3305, "demo-med-elena-2");
 
   const elenaState = {
-    doctor: doctors[0],
-    doctors,
+    isDemo: true,
+    doctor: null,
+    doctors: [],
     availability: alexState.availability,
     patients: [
       {
         id: "demo-patient-elena",
+        isDemo: true,
         name: "Elena Alvarez",
         age: 56,
         dob: "1970-09-21",
@@ -684,41 +691,20 @@ export function buildDemoStatesAndSlots(today = toLocalISO(new Date())) {
             date: addDaysIso(today, -2),
             read: false,
           },
+          {
+            id: "demo-notif-elena-inv-1",
+            type: "doctor_invitation",
+            category: "care",
+            severity: "info",
+            message: "Dr. Sarah Chen sent a clinician connection invitation. Review under Care → Doctor Invitations.",
+            date: today,
+            read: false,
+          },
         ],
         aiMessages: [],
-        nextVisit: {
-          id: "demo-patient-elena:next",
-          date: weekdays[2],
-          time: "09:30",
-          doctorId: "demo-doctor-chen",
-          doctorName: "Dr. Sarah Chen",
-          location: "MediSense Clinic — Suite 4B",
-          type: "Lab & Thyroid Review",
-          status: "confirmed",
-        },
-        appointmentHistory: [
-          {
-            id: "demo-appt-elena-past-1",
-            date: addDaysIso(today, -60),
-            time: "09:30",
-            doctorId: "demo-doctor-chen",
-            doctorName: "Dr. Sarah Chen",
-            type: "Thyroid Follow-up",
-            location: "MediSense Clinic — Suite 4B",
-            status: "Completed",
-            notes: "TSH 2.1 mIU/L within target. Continue Levothyroxine 75mcg daily.",
-          },
-        ],
-        messages: [
-          {
-            id: "demo-msg-elena-1",
-            sender: "doctor",
-            text: "Your recent TSH level came back at 2.1 mIU/L — right in range.",
-            date: addDaysIso(today, -5),
-            time: "14:20",
-            read: true,
-          },
-        ],
+        nextVisit: null,
+        appointmentHistory: [],
+        messages: [],
         ...elenaLife,
         body: {
           heightCm: 163,
@@ -741,7 +727,7 @@ export function buildDemoStatesAndSlots(today = toLocalISO(new Date())) {
           hospitalizations: [],
           documents: [],
         },
-        careTeam: [{ id: "demo-elena-ct1", name: "Dr. Sarah Chen", role: "Endocrinology", type: "doctor", doctorId: "doc1" }],
+        careTeam: [{ id: "demo-elena-cg1", name: "Priya Johnson", role: "Family Caregiver", type: "caregiver", isDemo: true }],
         healthShares: [],
         dataSources: [{ id: "demo-elena-src1", name: "MediSense manual entry", type: "manual", connected: true, lastSync: today }],
         goals: { dailySteps: 8000, sleepHours: 8, adherencePct: 95, weightTargetKg: 60 },
@@ -790,45 +776,168 @@ export function seedDevDemoAccounts(db, uploadsDir = null) {
     insertConsent.run("consent-seed-cg-alex", "demo-patient-alex", "caregiver_sharing", now);
     insertConsent.run("consent-seed-cg-elena", "demo-patient-elena", "caregiver_sharing", now);
 
-    // Doctor profiles
+    // Doctor profiles (explicit demo clinicians with verified credentials)
     const insDocProfile = db.prepare(`
-      INSERT OR IGNORE INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO doctor_profiles (id, user_id, name, specialty, email, phone, clinic, credentials, verified, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        user_id=excluded.user_id,
+        specialty=excluded.specialty,
+        clinic=excluded.clinic,
+        credentials=excluded.credentials,
+        verified=excluded.verified
     `);
     for (const doc of doctors) {
-      insDocProfile.run(doc.id, doc.userId, doc.name, doc.specialty, doc.email, doc.phone, doc.clinic, now);
+      insDocProfile.run(
+        doc.id,
+        doc.userId,
+        doc.name,
+        doc.specialty,
+        doc.email,
+        doc.phone,
+        doc.clinic,
+        doc.credentials || null,
+        doc.verified ? 1 : 0,
+        now
+      );
     }
 
-    // Doctor-patient relationships
-    const insDocRel = db.prepare(`
-      INSERT OR IGNORE INTO doctor_patient_relationships
-        (id, doctor_user_id, patient_user_id, status, permissions_json, created_at, updated_at)
-      VALUES (?, ?, ?, 'active', ?, ?, ?)
+    // Seed consent-based demo invitations spanning pending, accepted, declined, expired, and revoked states (clearly marked is_demo = 1)
+    const todayStr = toLocalISO(new Date());
+    const pastDateIso = (delta) => `${addDaysIso(todayStr, delta)}T10:00:00.000Z`;
+    const futureDateIso = (delta) => `${addDaysIso(todayStr, delta)}T23:59:59.000Z`;
+    const demoHash = (label) => crypto.createHash("sha256").update(`medisense-demo-invite:${label}`).digest("hex");
+
+    const insDemoInv = db.prepare(`
+      INSERT OR IGNORE INTO doctor_invitations
+        (id, doctor_user_id, patient_user_id, token_hash, status, message, proposed_permissions_json, expires_at, is_demo, responded_at, cancelled_at, revoked_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
     `);
-    insDocRel.run(
-      "demo-doc-rel-1",
+    const alexPerms = { medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: true, records: true };
+    const raoPerms = { medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: true };
+    const standardPerms = { medications: true, vitals: true, glucose: true, activity: false, sleep: false, nutrition: false, records: true };
+
+    insDemoInv.run(
+      "demo-inv-chen-alex",
       "demo-doctor-chen",
       "demo-patient-alex",
-      JSON.stringify({ medications: true, vitals: true, glucose: true, activity: true, sleep: true, nutrition: true, records: true }),
-      now,
-      now
+      demoHash("chen-alex"),
+      "accepted",
+      "Endocrinology continuity care & HbA1c monitoring.",
+      JSON.stringify(alexPerms),
+      futureDateIso(14),
+      pastDateIso(-120),
+      null,
+      null,
+      pastDateIso(-121),
+      pastDateIso(-120)
     );
-    insDocRel.run(
-      "demo-doc-rel-2",
-      "demo-doctor-chen",
-      "demo-patient-elena",
-      JSON.stringify({ medications: true, vitals: true, glucose: true, activity: false, sleep: false, nutrition: false, records: true }),
-      now,
-      now
-    );
-    insDocRel.run(
-      "demo-doc-rel-3",
+    insDemoInv.run(
+      "demo-inv-rao-alex",
       "demo-doctor-rao",
       "demo-patient-alex",
-      JSON.stringify({ medications: true, vitals: true, glucose: false, activity: false, sleep: false, nutrition: false, records: true }),
+      demoHash("rao-alex"),
+      "accepted",
+      "Cardiology consultation & ECG follow-up.",
+      JSON.stringify(raoPerms),
+      futureDateIso(14),
+      pastDateIso(-95),
+      null,
+      null,
+      pastDateIso(-96),
+      pastDateIso(-95)
+    );
+    // Pending invitation for Elena Alvarez (Elena does NOT inherit Alex's connected doctor automatically)
+    insDemoInv.run(
+      "demo-inv-chen-elena",
+      "demo-doctor-chen",
+      "demo-patient-elena",
+      demoHash("chen-elena-pending"),
+      "pending",
+      "I would like to coordinate your thyroid & lipid review once you grant access.",
+      JSON.stringify(standardPerms),
+      futureDateIso(7),
+      null,
+      null,
+      null,
       now,
       now
     );
+    // Historical declined, expired, and revoked invitations for demo visibility
+    insDemoInv.run(
+      "demo-inv-rao-elena-declined",
+      "demo-doctor-rao",
+      "demo-patient-elena",
+      demoHash("rao-elena-declined"),
+      "declined",
+      "Optional cardiology wellness screening invite.",
+      JSON.stringify(raoPerms),
+      futureDateIso(5),
+      pastDateIso(-10),
+      null,
+      null,
+      pastDateIso(-12),
+      pastDateIso(-10)
+    );
+    insDemoInv.run(
+      "demo-inv-rao-elena-expired",
+      "demo-doctor-rao",
+      "demo-patient-elena",
+      demoHash("rao-elena-expired"),
+      "expired",
+      "Previous follow-up invitation that passed its 7-day window.",
+      JSON.stringify(raoPerms),
+      pastDateIso(-3),
+      null,
+      null,
+      null,
+      pastDateIso(-11),
+      pastDateIso(-3)
+    );
+    insDemoInv.run(
+      "demo-inv-rao-elena-revoked",
+      "demo-doctor-rao",
+      "demo-patient-elena",
+      demoHash("rao-elena-revoked"),
+      "revoked",
+      "Past consultation access later revoked by patient.",
+      JSON.stringify(raoPerms),
+      futureDateIso(3),
+      pastDateIso(-30),
+      null,
+      pastDateIso(-15),
+      pastDateIso(-31),
+      pastDateIso(-15)
+    );
+
+    // Doctor-patient relationships (Alex accepted; Elena has NO accepted relationship — only revoked historical record)
+    const insDocRel = db.prepare(`
+      INSERT OR IGNORE INTO doctor_patient_relationships
+        (id, doctor_user_id, patient_user_id, invitation_id, status, permissions_json, is_demo, consent_granted_at, consent_revoked_at, consent_policy_version, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, '1.0', ?, ?)
+    `);
+    insDocRel.run("demo-doc-rel-1", "demo-doctor-chen", "demo-patient-alex", "demo-inv-chen-alex", "accepted", JSON.stringify(alexPerms), pastDateIso(-120), null, pastDateIso(-120), now);
+    insDocRel.run("demo-doc-rel-3", "demo-doctor-rao", "demo-patient-alex", "demo-inv-rao-alex", "accepted", JSON.stringify(raoPerms), pastDateIso(-95), null, pastDateIso(-95), now);
+    insDocRel.run("demo-doc-rel-rao-elena-rev", "demo-doctor-rao", "demo-patient-elena", "demo-inv-rao-elena-revoked", "revoked", JSON.stringify(raoPerms), pastDateIso(-30), pastDateIso(-15), pastDateIso(-30), pastDateIso(-15));
+
+    syncRelationshipPermissionsTable(db, "demo-doc-rel-1", alexPerms, now);
+    syncRelationshipPermissionsTable(db, "demo-doc-rel-3", raoPerms, now);
+    syncRelationshipPermissionsTable(db, "demo-doc-rel-rao-elena-rev", raoPerms, pastDateIso(-15));
+
+    insertConsent.run("consent-seed-doc-alex-chen", "demo-patient-alex", "doctor_care_sharing:demo-doctor-chen", pastDateIso(-120));
+    insertConsent.run("consent-seed-doc-alex-rao", "demo-patient-alex", "doctor_care_sharing:demo-doctor-rao", pastDateIso(-95));
+
+    const insAuditEv = db.prepare(`
+      INSERT OR IGNORE INTO invitation_audit_events
+        (id, invitation_id, relationship_id, actor_user_id, actor_role, event_type, previous_status, new_status, metadata_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insAuditEv.run("demo-ev-1", "demo-inv-chen-alex", "demo-doc-rel-1", "demo-patient-alex", "patient", "INVITATION_ACCEPTED", "pending", "accepted", JSON.stringify({ isDemo: true }), pastDateIso(-120));
+    insAuditEv.run("demo-ev-2", "demo-inv-rao-alex", "demo-doc-rel-3", "demo-patient-alex", "patient", "INVITATION_ACCEPTED", "pending", "accepted", JSON.stringify({ isDemo: true }), pastDateIso(-95));
+    insAuditEv.run("demo-ev-3", "demo-inv-chen-elena", null, "demo-doctor-chen", "doctor", "INVITATION_SENT", null, "pending", JSON.stringify({ isDemo: true }), now);
+    insAuditEv.run("demo-ev-4", "demo-inv-rao-elena-declined", null, "demo-patient-elena", "patient", "INVITATION_DECLINED", "pending", "declined", JSON.stringify({ isDemo: true }), pastDateIso(-10));
+    insAuditEv.run("demo-ev-5", "demo-inv-rao-elena-expired", null, "demo-doctor-rao", "system", "INVITATION_EXPIRED", "pending", "expired", JSON.stringify({ isDemo: true }), pastDateIso(-3));
+    insAuditEv.run("demo-ev-6", "demo-inv-rao-elena-revoked", "demo-doc-rel-rao-elena-rev", "demo-patient-elena", "patient", "RELATIONSHIP_REVOKED", "accepted", "revoked", JSON.stringify({ isDemo: true }), pastDateIso(-15));
 
     // Caregiver relationships (Priya monitors Alex & Elena with different granular permissions)
     const insCgRel = db.prepare(`

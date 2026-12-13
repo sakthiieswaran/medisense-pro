@@ -47,6 +47,20 @@ describe("searchAll (patient mode)", () => {
     expect(upper.length).toBe(lower.length);
     expect(upper.length).toBeGreaterThan(0);
   });
+  it("never falls back to an unassigned data.doctor and finds connected doctors from careTeam", () => {
+    const unconnected = makePatient({ careTeam: [], nextVisit: null });
+    const hitsNone = searchAll({ doctor: null, patients: [unconnected], availability: [] }, unconnected, "Sarah Chen");
+    expect(hitsNone.length).toBe(0);
+
+    const inviteHit = searchAll({ doctor: null, patients: [unconnected], availability: [] }, unconnected, "invitation");
+    expect(inviteHit.some((r) => r.nav?.params?.section === "invitations")).toBe(true);
+
+    const connected = makePatient({
+      careTeam: [{ id: "cd1", type: "doctor", doctorId: "doc9", name: "Dr. Meera Patel", specialty: "Cardiology", status: "accepted" }],
+    });
+    const hitsConnected = searchAll({ doctor: null, patients: [connected], availability: [] }, connected, "Meera");
+    expect(hitsConnected.some((r) => r.title === "Dr. Meera Patel")).toBe(true);
+  });
 });
 
 describe("searchDoctorPatients (doctor mode)", () => {

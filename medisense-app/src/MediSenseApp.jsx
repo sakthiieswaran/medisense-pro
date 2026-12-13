@@ -6,7 +6,7 @@ import {
   COLORS, FONT_STACK, FONT_IMPORT, ThemeProvider, ToastHost, toast, uid,
   STORAGE_KEY, SESSION_KEY, IconThemeToggle as IconThemeToggleBtn,
 } from "./shared.jsx";
-import { buildSeedData } from "./data/seed.js";
+import { buildSeedData, emptyClinicData } from "./data/seed.js";
 import {
   whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, isConnected, API_BASE,
   checkSessionValidity, touchSessionActivity, expireSession, subscribeAuthSync, initSessionMeta, getSessionMeta,
@@ -53,7 +53,7 @@ function RouteFallback() {
    ========================================================================= */
 
 function useMediSenseData() {
-  const [data, setData] = useState(() => buildSeedData());
+  const [data, setData] = useState(() => emptyClinicData());
   const [loading, setLoading] = useState(false);
 
   const loadForActiveUser = useCallback(async () => {
@@ -74,7 +74,7 @@ function useMediSenseData() {
     try { await window.storage.set(STORAGE_KEY, JSON.stringify(next), false); } catch {}
   }, []);
 
-  return { data, setData: persist, resetToSeed: () => setData(buildSeedData()), loadForActiveUser, loading };
+  return { data, setData: persist, resetToSeed: () => setData(emptyClinicData()), loadForActiveUser, loading };
 }
 
 function emptyPatient(name, customId = null, email = "") {
@@ -316,6 +316,8 @@ function AppShell({ data, setData, session, onLogout }) {
                       <Route path="/medications" element={<MedicationsHub patient={patient} updatePatient={updatePatient} />} />
                       <Route path="/records" element={<RecordsHub patient={patient} updatePatient={updatePatient} />} />
                       <Route path="/care" element={<CareHub data={data} setData={setData} patient={patient} updatePatient={updatePatient} initialSection={navParams.section} onConsumeParams={clearParams} />} />
+                      <Route path="/care/invitations" element={<CareHub data={data} setData={setData} patient={patient} updatePatient={updatePatient} initialSection="invitations" onConsumeParams={clearParams} />} />
+                      <Route path="/care/doctors" element={<CareHub data={data} setData={setData} patient={patient} updatePatient={updatePatient} initialSection="doctors" onConsumeParams={clearParams} />} />
                       <Route path="/insights" element={<InsightsHub data={data} patient={patient} updatePatient={updatePatient} initialSection={navParams.section} onConsumeParams={clearParams} />} />
                       <Route path="/reports" element={<InsightsHub data={data} patient={patient} updatePatient={updatePatient} initialSection="reports" onConsumeParams={clearParams} />} />
                       <Route path="/profile" element={<ProfileHub data={data} setData={setData} patient={patient} updatePatient={updatePatient} />} />
@@ -327,7 +329,7 @@ function AppShell({ data, setData, session, onLogout }) {
 
                   {role === "doctor" && (
                     <Routes>
-                      <Route path="/doctor" element={<DoctorPatientsList data={data} onSelect={(pid) => goTo("patients", { patientId: pid })} />} />
+                      <Route path="/doctor" element={<DoctorPatientsList data={data} setData={setData} onSelect={(pid) => goTo("patients", { patientId: pid })} />} />
                       <Route path="/doctor/patients/:patientId" element={<DoctorDetailRoute data={data} setData={setData} onBack={() => navigate("/doctor")} />} />
                       <Route path="/doctor/availability" element={<DoctorAvailability data={data} setData={setData} />} />
                       <Route path="/doctor/profile" element={<DoctorProfile data={data} setData={setData} />} />
@@ -555,13 +557,13 @@ export default function MediSenseApp() {
     const isAlexDemo = ALLOW_DEMO && user.email?.toLowerCase() === "alex@medisense.demo";
     if (user.role === "patient") {
       if (!workingData || (isNewRegistration && !isAlexDemo)) {
-        const seed = buildSeedData();
         if (isAlexDemo && !workingData) {
+          const seed = buildSeedData();
           workingData = seed;
           resolvedPatientId = seed.patients[0].id;
         } else {
-          const fresh = emptyPatient(user.name, user.id, user.email);
-          workingData = { ...seed, patients: [fresh] };
+          const fresh = { ...emptyPatient(user.name, user.id, user.email), careTeam: [], healthShares: [] };
+          workingData = emptyClinicData({ patients: [fresh] });
           resolvedPatientId = fresh.id;
         }
       } else {
@@ -581,17 +583,37 @@ export default function MediSenseApp() {
         try { await remoteSet(STORAGE_KEY, JSON.stringify(workingData)); } catch {}
       }
     } else {
-      if (!workingData) {
-        workingData = buildSeedData();
+      const isDemoClinician = ALLOW_DEMO && user.email?.toLowerCase().endsWith("@medisense.demo");
+      if (!workingData || (isNewRegistration && !isDemoClinician)) {
+        if (isDemoClinician) {
+          workingData = buildSeedData();
+        } else {
+          workingData = emptyClinicData({
+            doctor: user.role === "doctor" ? {
+              id: user.id,
+              name: user.name || "Clinician",
+              specialty: user.specialty || "General Medicine",
+              clinic: user.clinic || "",
+              credentials: user.credentials || "",
+              verified: Boolean(user.verified),
+              email: user.email || "",
+              phone: "",
+            } : null,
+          });
+        }
       }
-      if (user.role === "doctor" && workingData.doctor) {
+      if (user.role === "doctor") {
         workingData = {
           ...workingData,
           doctor: {
-            ...workingData.doctor,
+            ...(workingData.doctor || {}),
             id: user.id,
-            name: user.name || workingData.doctor.name,
-            email: user.email || workingData.doctor.email,
+            name: user.name || workingData.doctor?.name || "Clinician",
+            specialty: user.specialty || workingData.doctor?.specialty || "General Medicine",
+            clinic: user.clinic ?? workingData.doctor?.clinic ?? "",
+            credentials: user.credentials ?? workingData.doctor?.credentials ?? "",
+            verified: typeof user.verified === "boolean" ? user.verified : Boolean(workingData.doctor?.verified),
+            email: user.email || workingData.doctor?.email || "",
           },
         };
       }

@@ -28,7 +28,7 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
 
   it("1. Migrations inspection: executes all migrations and validates schema versioning", () => {
     const migrations = db.prepare("SELECT * FROM schema_migrations ORDER BY version ASC").all();
-    assert.equal(migrations.length, 5, "Migrations 1 through 5 must be applied");
+    assert.equal(migrations.length, 6, "Migrations 1 through 6 must be applied");
     assert.equal(migrations[0].version, 1);
     assert.equal(migrations[0].name, "initial_relational_schema");
     assert.equal(migrations[1].version, 2);
@@ -39,6 +39,8 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
     assert.equal(migrations[3].name, "sessions_and_security_policies");
     assert.equal(migrations[4].version, 5);
     assert.equal(migrations[4].name, "mental_wellbeing_entries");
+    assert.equal(migrations[5].version, 6);
+    assert.equal(migrations[5].name, "doctor_invitations_and_relationship_consent");
 
     // Verify key tables exist
     const tables = db
@@ -54,6 +56,9 @@ describe("Database Architecture, Integrity & Backup Verification", () => {
       "doctor_profiles",
       "caregiver_relationships",
       "doctor_patient_relationships",
+      "doctor_invitations",
+      "relationship_permissions",
+      "invitation_audit_events",
       "doctor_availability",
       "medications",
       "dose_history",

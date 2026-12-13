@@ -1297,6 +1297,57 @@ export async function revokeDoctorShare(doctorId) {
   });
 }
 
+export async function searchPatientsForInvite(query) {
+  return authFetch(`/api/doctor/patients/search?q=${encodeURIComponent(String(query || "").trim())}`);
+}
+
+export async function sendDoctorInvitation(payload) {
+  return authFetch("/api/doctor/invitations", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchDoctorInvitations() {
+  return authFetch("/api/doctor/invitations");
+}
+
+export async function cancelDoctorInvitation(id) {
+  return authFetch(`/api/doctor/invitations/${encodeURIComponent(id)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export async function fetchPatientInvitations() {
+  return authFetch("/api/care/invitations");
+}
+
+export async function acceptDoctorInvitation(id, permissions) {
+  return authFetch(`/api/care/invitations/${encodeURIComponent(id)}/accept`, {
+    method: "POST",
+    body: JSON.stringify(permissions ? { permissions } : {}),
+  });
+}
+
+export async function declineDoctorInvitation(id) {
+  return authFetch(`/api/care/invitations/${encodeURIComponent(id)}/decline`, {
+    method: "POST",
+  });
+}
+
+export async function updateDoctorPermissions(doctorId, permissions) {
+  return authFetch(`/api/care/doctors/${encodeURIComponent(doctorId)}/permissions`, {
+    method: "PATCH",
+    body: JSON.stringify({ permissions }),
+  });
+}
+
+export async function revokeDoctorRelationship(doctorId) {
+  return authFetch(`/api/care/doctors/${encodeURIComponent(doctorId)}/revoke`, {
+    method: "POST",
+  });
+}
+
 export async function fetchAvailability(doctorId) {
   const qs = doctorId ? `?doctorId=${encodeURIComponent(doctorId)}` : "";
   return authFetch(`/api/availability${qs}`);
