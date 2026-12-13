@@ -207,7 +207,7 @@ const DEPRECATED_GEMINI_MODELS = /^(gemini-1\.[05]|gemini-2\.[05])(-|$)/i;
 
 function resolveGeminiConfig(env, isProd, options = {}) {
   const rawKey = String(options.geminiApiKey ?? env.GEMINI_API_KEY ?? "").trim();
-  const requestedModel = String(options.geminiModel ?? env.GEMINI_MODEL ?? "gemini-3.8-flash").trim();
+  const requestedModel = String(options.geminiModel ?? env.GEMINI_MODEL ?? "gemini-3.5-flash-lite").trim();
 
   if (!MODEL_RE.test(requestedModel)) {
     throw new Error(
@@ -218,9 +218,9 @@ function resolveGeminiConfig(env, isProd, options = {}) {
   let model = requestedModel;
   if (DEPRECATED_GEMINI_MODELS.test(requestedModel)) {
     console.warn(
-      `[medisense-config] NOTICE: Deprecated model "${requestedModel}" replaced with supported "gemini-3.8-flash".`
+      `[medisense-config] NOTICE: Deprecated model "${requestedModel}" replaced with supported "gemini-3.5-flash-lite".`
     );
-    model = "gemini-3.8-flash";
+    model = "gemini-3.5-flash-lite";
   }
 
   const rawTimeout = options.aiTimeoutMs ?? env.AI_TIMEOUT_MS;
@@ -623,6 +623,7 @@ export function publicHealthConfig(config) {
     storage: "sqlite",
     persistentStorageConfigured: Boolean(config.storage?.persistentDiskConfigured || config.supabase?.configured),
     aiConfigured: Boolean(config.gemini?.configured),
+    aiModel: config.gemini?.model || "gemini-3.5-flash-lite",
     supabaseConfigured: Boolean(config.supabase?.configured),
     pushConfigured: Boolean(config.vapid?.configured || !config.isProd),
     smtpConfigured: Boolean(config.smtp?.configured),

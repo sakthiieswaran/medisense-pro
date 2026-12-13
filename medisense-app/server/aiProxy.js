@@ -409,7 +409,7 @@ export function registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, ge
       content: [{ type: "text", text: m.content.trim().slice(0, 4000) }],
     }));
 
-    const modelName = geminiConfig?.model || process.env.GEMINI_MODEL || "gemini-3.8-flash";
+    const modelName = geminiConfig?.model || process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
     const timeoutMs = Number(geminiConfig?.timeoutMs || process.env.AI_TIMEOUT_MS || 25000);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("AI request timed out")), timeoutMs);
@@ -441,7 +441,7 @@ export function registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, ge
         },
       };
 
-      const callOptions = { timeout_ms: timeoutMs, fetchOptions: { signal: controller.signal } };
+      const callOptions = { timeout_ms: timeoutMs, maxRetries: 1, fetchOptions: { signal: controller.signal } };
 
       const withTimeout = (promise) =>
         Promise.race([
@@ -460,6 +460,7 @@ export function registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, ge
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Connection", "keep-alive");
+        res.flushHeaders?.();
 
         let fullText = "";
         for await (const event of eventStream) {
@@ -503,8 +504,9 @@ export function registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, ge
     } catch (err) {
       console.error("[medisense-ai] Gemini error:", err.message);
       const timedOut = isTimeoutError(err);
-      const code = timedOut ? "AI_TIMEOUT" : err.code || "AI_PROVIDER_ERROR";
-      const status = timedOut ? 504 : err.status === 429 ? 429 : 502;
+      const rateLimited = err?.status === 429 || err?.statusCode === 429;
+      const code = timedOut ? "AI_TIMEOUT" : rateLimited ? "AI_RATE_LIMITED" : err.code || "AI_PROVIDER_ERROR";
+      const status = timedOut ? 504 : rateLimited ? 429 : 502;
       const errMsg = timedOut
         ? "The AI assistant took too long to respond. Please retry in a moment."
         : "Unable to generate an AI response right now. Please try again later.";
@@ -535,7 +537,7 @@ export function registerAIRoutes(app, { requireAuth, aiLimiter, logAudit, db, ge
       return res.status(400).json({ error: "Report content is required for summarization." });
     }
 
-    const modelName = geminiConfig?.model || process.env.GEMINI_MODEL || "gemini-3.8-flash";
+    const modelName = geminiConfig?.model || process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
     const timeoutMs = Number(geminiConfig?.timeoutMs || process.env.AI_TIMEOUT_MS || 25000);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("AI request timed out")), timeoutMs);
@@ -562,7 +564,7 @@ Provide a factual summary of the clinical metrics, trends, and questions to disc
             store: false,
             generation_config: { thinking_level: "low", max_output_tokens: 1024 },
           },
-          { timeout_ms: timeoutMs, fetchOptions: { signal: controller.signal } }
+          { timeout_ms: timeoutMs, maxRetries: 1, fetchOptions: { signal: controller.signal } }
         ),
         new Promise((_, reject) => {
           controller.signal.addEventListener("abort", () => {

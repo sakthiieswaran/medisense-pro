@@ -53,13 +53,23 @@ function nowTimeLabel() {
   return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function formatGeminiModelLabel(model) {
+  const m = String(model || "").trim().toLowerCase();
+  if (!m) return "Gemini 3.5 Flash-Lite";
+  if (m === "gemini-3.5-flash-lite") return "Gemini 3.5 Flash-Lite";
+  if (m === "gemini-3.8-flash") return "Gemini 3.8 Flash";
+  if (m === "gemini-3.1-flash-lite") return "Gemini 3.1 Flash-Lite";
+  if (m === "gemini-3.1-pro-preview") return "Gemini 3.1 Pro";
+  return m;
+}
+
 function AIChat({ data, patient, updatePatient }) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [streamingReply, setStreamingReply] = useState("");
   const [lastError, setLastError] = useState(null);
   const [failedPrompt, setFailedPrompt] = useState("");
-  const [aiStatus, setAiStatus] = useState({ checked: false, aiConfigured: null, consentGranted: true });
+  const [aiStatus, setAiStatus] = useState({ checked: false, aiConfigured: null, aiModel: null, consentGranted: true });
   const messages = patient.aiMessages || [];
   const suggestions = [
     "What medicines do I need to take today?",
@@ -87,6 +97,7 @@ function AIChat({ data, patient, updatePatient }) {
         setAiStatus({
           checked: true,
           aiConfigured: health ? Boolean(health.aiConfigured) : null,
+          aiModel: health?.aiModel || null,
           consentGranted,
         });
       }
@@ -134,7 +145,9 @@ function AIChat({ data, patient, updatePatient }) {
               ? "Gemini AI requires GEMINI_API_KEY configured in server environment variables (server/.env or Vercel Project Settings)."
               : e.code === "AI_TIMEOUT"
                 ? "The AI service took too long to respond. Click Retry below to try again."
-                : e.message || "Unable to reach the MediSense AI service right now. Check server status and retry.";
+                : e.code === "AI_RATE_LIMITED"
+                  ? "Too many AI requests in a short window. Please wait a moment and click Retry."
+                  : e.message || "Unable to reach the MediSense AI service right now. Check server status and retry.";
       setLastError({ code: e.code || "AI_ERROR", message: errMsg });
       toast(errMsg, e.code === "AI_NOT_CONFIGURED" ? "warning" : "error", { groupKey: "ai-chat-error" });
     } finally {
@@ -155,7 +168,7 @@ function AIChat({ data, patient, updatePatient }) {
       ? { label: "Serverless / Local Session", bg: COLORS.surface2, fg: COLORS.inkSoft }
       : aiStatus.aiConfigured === false
         ? { label: "GEMINI_API_KEY Missing on Server", bg: COLORS.warningSoft, fg: COLORS.amber }
-        : { label: "Gemini 3.8 Flash · Context Grounded", bg: COLORS.mint, fg: COLORS.primaryDark };
+        : { label: `${formatGeminiModelLabel(aiStatus.aiModel)} · Context Grounded`, bg: COLORS.mint, fg: COLORS.primaryDark };
 
   return (
     <Card className="p-4 sm:p-5">

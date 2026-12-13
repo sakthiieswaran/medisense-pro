@@ -46,6 +46,7 @@ describe("End-to-End User Journey Verification (Synthetic Data Only)", () => {
       disableRateLimit: true,
       seedDemo: false,
       doctorInviteCode: "CLINIC-E2E-2026",
+      geminiApiKey: "",
     });
     db = app.locals.db;
     const started = await startTestServer(app);

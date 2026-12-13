@@ -8,6 +8,10 @@ export default function handler(req, res) {
   if (req.method !== "GET") return res.status(405).json({ error: "Method Not Allowed" });
 
   const geminiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  const rawModel = String(process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+  const aiModel = /^(gemini-1\.[05]|gemini-2\.[05])(-|$)/i.test(rawModel) || !/^[a-zA-Z0-9._:-]{2,64}$/.test(rawModel)
+    ? "gemini-3.5-flash-lite"
+    : rawModel;
   const resendKey = String(process.env.RESEND_API_KEY || "").trim();
   const dpoEmail = String(process.env.DPO_EMAIL || "").trim() || null;
   const dpoName = String(process.env.DPO_NAME || "").trim() || null;
@@ -16,7 +20,8 @@ export default function handler(req, res) {
     ok: true,
     service: "medisense-vercel-serverless",
     mode: "serverless",
-    aiConfigured: Boolean(geminiKey && geminiKey.length >= 20 && !/your-|placeholder/i.test(geminiKey)),
+    aiConfigured: Boolean(geminiKey && geminiKey.length >= 20 && !/\s/.test(geminiKey) && !/^(your[-_]|replace[-_]|placeholder|changeme|example|<)/i.test(geminiKey)),
+    aiModel,
     resendConfigured: Boolean(resendKey && resendKey.length >= 10),
     openFdaEnabled: process.env.ENABLE_OPENFDA_LOOKUP !== "false",
     dpoConfigured: Boolean(dpoEmail),

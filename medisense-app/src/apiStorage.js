@@ -1017,7 +1017,7 @@ export async function askAI({ messages, patientContext = "", targetPatientId = n
 
   const endpoint = `${API_BASE || ""}/api/ai-chat`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 28000);
+  const timer = setTimeout(() => controller.abort(), 30000);
 
   let res;
   try {

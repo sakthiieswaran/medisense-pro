@@ -7,6 +7,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { createApp } from "../index.js";
 import vercelAiHandler from "../../../api/ai-chat.js";
+import vercelHealthHandler from "../../../api/health.js";
 import vercelInteractionHandler from "../../../api/interactions/check.js";
 
 const TEST_SECRET = "MaturityTestSecret-LongRandomHexValue-2026-MediSense";
@@ -316,6 +317,54 @@ describe("Product Maturity Backend Suite: AI Proxy, Mental Wellbeing, Interactio
       const resUnauth = makeMockRes();
       await vercelAiHandler({ method: "POST", headers: {}, body: { messages: [{ role: "user", content: "Hi" }] } }, resUnauth);
       assert.equal(resUnauth.result.statusCode, 401);
+
+      // Tampered non-standalone JWT -> 401
+      const resBadJwt = makeMockRes();
+      await vercelAiHandler(
+        {
+          method: "POST",
+          headers: { authorization: "Bearer eyJinvalid.tampered.token" },
+          body: { messages: [{ role: "user", content: "Hi" }] },
+        },
+        resBadJwt
+      );
+      assert.equal(resBadJwt.result.statusCode, 401);
+
+      // 14-char standalone demo token (e.g., local_token_p1) accepted even when JWT_SECRET is set, returning 503 if key unset
+      const resDemoNoKey = makeMockRes();
+      await vercelAiHandler(
+        {
+          method: "POST",
+          headers: { authorization: "Bearer local_token_p1" },
+          body: { messages: [{ role: "user", content: "Hi" }] },
+        },
+        resDemoNoKey
+      );
+      assert.equal(resDemoNoKey.result.statusCode, 503);
+      assert.equal(resDemoNoKey.result.parsed.code, "AI_NOT_CONFIGURED");
+
+      // Empty whitespace message -> 400 INVALID_REQUEST once key check passes
+      process.env.GEMINI_API_KEY = "test-placeholder-sufficient-length-key-12345";
+      const resEmptyMsg = makeMockRes();
+      await vercelAiHandler(
+        {
+          method: "POST",
+          headers: { authorization: "Bearer local_token_p1" },
+          body: { messages: [{ role: "user", content: "   " }] },
+        },
+        resEmptyMsg
+      );
+      assert.equal(resEmptyMsg.result.statusCode, 400);
+      assert.equal(resEmptyMsg.result.parsed.code, "INVALID_REQUEST");
+
+      // Serverless /api/health reports aiConfigured + aiModel without ever exposing GEMINI_API_KEY
+      const resHealth = makeMockRes();
+      await vercelHealthHandler({ method: "GET", headers: {} }, resHealth);
+      assert.equal(resHealth.result.statusCode, 200);
+      assert.equal(resHealth.result.parsed.aiConfigured, true);
+      assert.equal(resHealth.result.parsed.aiModel, "gemini-3.5-flash-lite");
+      assert.ok(!resHealth.result.rawBody.includes("test-placeholder-sufficient-length-key"));
+      delete process.env.GEMINI_API_KEY;
 
       // Valid JWT + missing key -> 503
       const jwt = signTestJwt({ id: "u1", role: "patient" }, TEST_SECRET);
