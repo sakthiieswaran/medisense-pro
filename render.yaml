@@ -5,7 +5,7 @@ services:
     plan: starter
     region: oregon
     rootDir: medisense-app/server
-    buildCommand: npm install --omit=dev
+    buildCommand: npm ci --omit=dev
     startCommand: npm start
     healthCheckPath: /api/health
     autoDeploy: true
@@ -16,8 +16,6 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: PORT
-        value: "4000"
       - key: DATA_DIR
         value: /var/data
       - key: ENABLE_DEMO_ACCOUNTS

@@ -8,6 +8,7 @@ import { createApp } from "../index.js";
 import { createOnlineBackup, listBackupFiles, verifyBackupRestore } from "../backupUtils.js";
 import vercelInteractionsHandler from "../../../api/interactions/check.js";
 import vercelResetHandler from "../../../api/send-reset-code.js";
+import vercelHealthHandler from "../../../api/health.js";
 import { applyServerlessCors } from "../../../api/_shared.js";
 
 const TEST_SECRET = "DeploymentInfraValidationSecret-LongRandomHex-2026";
@@ -198,6 +199,12 @@ describe("Deployment Infrastructure: Persistent DATA_DIR, Health Checks, Online 
       const resIntForbidden = makeMockRes();
       await vercelInteractionsHandler({ method: "POST", headers: { origin: "https://evil.example.com" }, body: {} }, resIntForbidden);
       assert.equal(resIntForbidden.result.statusCode, 403);
+
+      const resHealthOk = makeMockRes();
+      vercelHealthHandler({ method: "GET", headers: { origin: "https://medisense-pro.vercel.app" } }, resHealthOk);
+      assert.equal(resHealthOk.result.statusCode, 200);
+      assert.equal(resHealthOk.result.parsed.ok, true);
+      assert.equal(resHealthOk.result.parsed.mode, "serverless");
     } finally {
       if (prevEnv !== undefined) process.env.VERCEL_ENV = prevEnv;
       else delete process.env.VERCEL_ENV;
