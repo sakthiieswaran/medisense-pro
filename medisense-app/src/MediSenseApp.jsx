@@ -305,7 +305,7 @@ function AppShell({ data, setData, session, onLogout }) {
           </div>
 
           <main id="main-content" className="p-3.5 sm:p-6 md:p-7 lg:p-8 pb-[calc(env(safe-area-inset-bottom)+88px)] md:pb-8 max-w-6xl mx-auto">
-            <ErrorBoundary onReset={() => goTo(role === "doctor" ? "patients" : role === "caregiver" ? "caregiver" : "today")}>
+            <ErrorBoundary resetKey={location.pathname} onReset={() => goTo(role === "doctor" ? "patients" : role === "caregiver" ? "caregiver" : "today")}>
               <Suspense fallback={<RouteFallback />}>
                 <div key={location.pathname} style={{ animation: "fadeIn 0.18s ease-out" }}>
                   {role === "patient" && (

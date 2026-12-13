@@ -16,7 +16,7 @@ import { askAI, summarizeReport, isConnected, checkServerHealth, getPrivacySumma
 function buildAIContext(patient, doctor) {
   const schedule = todaysSchedule(patient);
   const d7 = computeAdherence(patient.logs, 7);
-  const recentMissed = patient.logs
+  const recentMissed = (Array.isArray(patient?.logs) ? patient.logs : [])
     .filter((l) => l.status === "Missed" && l.date >= addDays(todayISO(), -14))
     .map((l) => `${l.medName} on ${l.date} at ${l.scheduledTime}`);
   const trends = healthTrendSummaries(patient).map((t) => `${t.label}: ${t.direction}`).join("; ");
@@ -40,7 +40,7 @@ Primary doctor: ${doctor?.name || "Unassigned"}${doctor?.specialty ? ` (${doctor
 Today's schedule: ${schedule.map((s) => `${s.name} ${s.dosage} at ${to12h(s.time)} (${s.status})`).join("; ") || "none"}.
 7-day adherence: ${d7}%.
 Recent missed doses (last 14 days): ${recentMissed.join("; ") || "none"}.
-Active medications: ${patient.medications.filter((m) => m.active).map((m) => `${m.name} ${m.dosage}${m.unit}, ${m.frequency}`).join("; ") || "none"}.
+Active medications: ${(Array.isArray(patient?.medications) ? patient.medications : []).filter((m) => m?.active).map((m) => `${m.name} ${m.dosage ?? ""}${m.unit ?? ""}, ${m.frequency || ""}`).join("; ") || "none"}.
 Latest vitals: HR ${latestHr ? `${latestHr.heartRate} BPM (${latestHr.date})` : "unavailable"}; BP ${latestBp ? `${latestBp.systolic}/${latestBp.diastolic} mmHg (${latestBp.date})` : "unavailable"}.
 Hydration: ${todayHydration ? `${todayHydration.ml} ml / ${todayHydration.targetMl || 2000} ml (${todayHydration.date})` : "unavailable"}.
 Recent lab results: ${labs}.

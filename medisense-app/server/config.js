@@ -443,6 +443,11 @@ function resolveResendConfig(env, nodeEnv) {
   if (from && !from.includes("<") && EMAIL_RE.test(from)) {
     from = `MediSense <${from}>`;
   }
+  if (nodeEnv === "production" && from.toLowerCase().includes("onboarding@resend.dev")) {
+    console.warn(
+      "[medisense-config] NOTICE: RESEND_FROM_EMAIL is using onboarding@resend.dev in production. Verify a custom sender domain in Resend to deliver OTP emails to arbitrary users."
+    );
+  }
 
   return {
     configured: true,

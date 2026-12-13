@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { computeAdherence, missedDaysCount, checkInteraction, todaysSchedule, buildSeedData } from "../seed.js";
+import { metricSeries, adherenceTimePattern } from "../healthRecords.js";
 import { todayISO, addDays } from "../../shared.jsx";
 
 describe("computeAdherence", () => {
@@ -99,5 +100,20 @@ describe("buildSeedData", () => {
     booked.forEach((s) => {
       expect(data.patients.some((p) => p.id === s.patientId)).toBe(true);
     });
+  });
+
+  it("handles partial synced patient objects safely without throwing", () => {
+    const partial = {
+      id: "p-partial",
+      name: "Partial Patient",
+      medications: [{ id: "m1", name: "Atorvastatin", dosage: "20mg", active: true }],
+      logs: [{ status: "Taken" }],
+    };
+    expect(todaysSchedule(partial)).toEqual([]);
+    expect(todaysSchedule(null)).toEqual([]);
+    expect(computeAdherence(null)).toBe(0);
+    expect(missedDaysCount(undefined)).toBe(0);
+    expect(metricSeries(partial, "heartRate")).toEqual([]);
+    expect(() => adherenceTimePattern(partial)).not.toThrow();
   });
 });

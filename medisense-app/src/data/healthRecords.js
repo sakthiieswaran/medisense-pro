@@ -27,23 +27,25 @@ export const CATEGORIES = {
 /* Registry of every vital-sign / body metric with a reusable detail page.
    `get` pulls the raw {date, value} series straight from the patient's
    healthRecords/body arrays — the one place this data lives. */
+const recs = (p) => (Array.isArray(p?.healthRecords) ? p.healthRecords : []);
+
 export const VITAL_METRICS = {
   heartRate: { key: "heartRate", label: "Heart Rate", unit: "BPM", category: CATEGORIES.VITALS,
-    normal: [60, 100], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.heartRate, source: r.source })) },
+    normal: [60, 100], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.heartRate, source: r.source })) },
   restingHeartRate: { key: "restingHeartRate", label: "Resting Heart Rate", unit: "BPM", category: CATEGORIES.VITALS,
-    normal: [50, 80], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.restingHeartRate, source: r.source })).filter((r) => r.value != null) },
+    normal: [50, 80], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.restingHeartRate, source: r.source })).filter((r) => r.value != null) },
   bloodPressure: { key: "bloodPressure", label: "Blood Pressure", unit: "mmHg", category: CATEGORIES.VITALS,
-    normal: [90, 120], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.systolic, secondary: r.diastolic, source: r.source })) },
+    normal: [90, 120], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.systolic, secondary: r.diastolic, source: r.source })) },
   glucose: { key: "glucose", label: "Blood Glucose", unit: "mg/dL", category: CATEGORIES.VITALS,
-    normal: [70, 140], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.glucose, source: r.source })) },
+    normal: [70, 140], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.glucose, source: r.source })) },
   temperature: { key: "temperature", label: "Body Temperature", unit: "°F", category: CATEGORIES.VITALS,
-    normal: [97, 99], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.temperature, source: r.source })) },
+    normal: [97, 99], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.temperature, source: r.source })) },
   bloodOxygen: { key: "bloodOxygen", label: "Blood Oxygen", unit: "% SpO₂", category: CATEGORIES.VITALS,
-    normal: [95, 100], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.bloodOxygen, source: r.source })).filter((r) => r.value != null) },
+    normal: [95, 100], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.bloodOxygen, source: r.source })).filter((r) => r.value != null) },
   respiratoryRate: { key: "respiratoryRate", label: "Respiratory Rate", unit: "breaths/min", category: CATEGORIES.VITALS,
-    normal: [12, 20], get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.respiratoryRate, source: r.source })).filter((r) => r.value != null) },
+    normal: [12, 20], get: (p) => recs(p).map((r) => ({ date: r.date, value: r.respiratoryRate, source: r.source })).filter((r) => r.value != null) },
   weight: { key: "weight", label: "Weight", unit: "kg", category: CATEGORIES.BODY,
-    normal: null, get: (p) => p.healthRecords.map((r) => ({ date: r.date, value: r.weight, source: r.source })) },
+    normal: null, get: (p) => recs(p).map((r) => ({ date: r.date, value: r.weight, source: r.source })) },
 };
 
 export function metricSeries(patient, key, days = 30) {
@@ -105,9 +107,9 @@ export function adherenceBreakdown(patient) {
    pattern like "Most missed doses occur between 7 PM and 9 PM." */
 export function adherenceTimePattern(patient) {
   const buckets = {};
-  patient.logs.forEach((l) => {
+  (Array.isArray(patient?.logs) ? patient.logs : []).forEach((l) => {
     if (l.status !== "Missed" && l.status !== "Taken" && l.status !== "Late") return;
-    const hour = parseInt(l.scheduledTime.split(":")[0], 10);
+    const hour = parseInt(String(l.scheduledTime || "00:00").split(":")[0], 10);
     buckets[hour] = buckets[hour] || { missed: 0, total: 0 };
     buckets[hour].total += 1;
     if (l.status === "Missed") buckets[hour].missed += 1;
@@ -153,7 +155,7 @@ export function timelineEvents(patient, { date = todayISO(), days = 1 } = {}) {
   const cutoff = addDays(date, -(days - 1));
   const events = [];
 
-  patient.logs.filter((l) => l.date >= cutoff && l.date <= date && l.status !== "Upcoming").forEach((l) => {
+  (Array.isArray(patient?.logs) ? patient.logs : []).filter((l) => l.date >= cutoff && l.date <= date && l.status !== "Upcoming").forEach((l) => {
     events.push({ id: l.id, date: l.date, time: l.actualTime || l.scheduledTime, category: CATEGORIES.MEDICATION,
       title: `${l.medName} ${l.status === "Missed" ? "missed" : l.status === "Late" ? "taken (late)" : "taken"}`,
       status: l.status });

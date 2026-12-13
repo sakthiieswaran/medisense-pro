@@ -16,6 +16,12 @@ export default class ErrorBoundary extends React.Component {
     console.error("[MediSense ErrorBoundary]", error, info);
   }
 
+  componentDidUpdate(prevProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, errorMessage: "" });
+    }
+  }
+
   reset = () => {
     this.setState({ hasError: false, errorMessage: "" });
     this.props.onReset?.();

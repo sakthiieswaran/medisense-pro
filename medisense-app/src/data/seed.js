@@ -402,18 +402,30 @@ export function buildSeedData() {
 export function todaysSchedule(patient) {
   const t = todayISO();
   const rows = [];
-  patient.medications.filter((m) => m.active).forEach((med) => {
-    med.times.forEach((time) => {
-      const log = patient.logs.find((l) => l.medId === med.id && l.date === t && l.scheduledTime === time);
-      rows.push({ medId: med.id, name: med.name, dosage: `${med.dosage}${med.unit}`, time, instructions: med.instructions, status: log ? log.status : "Upcoming", logId: log?.id });
+  const meds = Array.isArray(patient?.medications) ? patient.medications : [];
+  const logs = Array.isArray(patient?.logs) ? patient.logs : [];
+  meds.filter((m) => m && m.active).forEach((med) => {
+    const times = Array.isArray(med.times) ? med.times : [];
+    times.forEach((time) => {
+      const log = logs.find((l) => l.medId === med.id && l.date === t && l.scheduledTime === time);
+      rows.push({
+        medId: med.id,
+        name: med.name,
+        dosage: `${med.dosage ?? ""}${med.unit ?? ""}`,
+        time,
+        instructions: med.instructions,
+        status: log ? log.status : "Upcoming",
+        logId: log?.id,
+      });
     });
   });
-  return rows.sort((a, b) => a.time.localeCompare(b.time));
+  return rows.sort((a, b) => String(a.time || "").localeCompare(String(b.time || "")));
 }
 
 export function computeAdherence(logs, days = 7) {
   const cutoff = addDays(todayISO(), -days);
-  const relevant = logs.filter((l) => l.date >= cutoff && l.date < todayISO() && l.status !== "Upcoming");
+  const safeLogs = Array.isArray(logs) ? logs : [];
+  const relevant = safeLogs.filter((l) => l.date >= cutoff && l.date < todayISO() && l.status !== "Upcoming");
   if (!relevant.length) return 0;
   const taken = relevant.filter((l) => l.status === "Taken" || l.status === "Late").length;
   return Math.round((taken / relevant.length) * 100);
@@ -421,7 +433,8 @@ export function computeAdherence(logs, days = 7) {
 
 export function missedDaysCount(logs, days = 30) {
   const cutoff = addDays(todayISO(), -days);
-  const missedDates = new Set(logs.filter((l) => l.status === "Missed" && l.date >= cutoff).map((l) => l.date));
+  const safeLogs = Array.isArray(logs) ? logs : [];
+  const missedDates = new Set(safeLogs.filter((l) => l.status === "Missed" && l.date >= cutoff).map((l) => l.date));
   return missedDates.size;
 }
 
