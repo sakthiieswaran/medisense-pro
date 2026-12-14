@@ -3909,8 +3909,8 @@ const isEntrypoint =
 if (isEntrypoint) {
   const app = createApp();
   const { port, nodeEnv } = app.locals.config;
-  const server = app.listen(port, () => {
-    const label = nodeEnv === "production" ? `port ${port}` : `http://localhost:${port}`;
+  const server = app.listen(port, "0.0.0.0", () => {
+    const label = nodeEnv === "production" ? `0.0.0.0:${port}` : `http://localhost:${port}`;
     console.log(`MediSense server listening on ${label} (${nodeEnv})`);
   });
   server.keepAliveTimeout = 65000;

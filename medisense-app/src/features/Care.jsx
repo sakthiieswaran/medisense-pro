@@ -376,9 +376,11 @@ function Doctors({ data, setData, patient, onOpenInvitations, onManageSharing, o
   const [remoteDoctors, setRemoteDoctors] = useState([]);
   const [remoteHistory, setRemoteHistory] = useState([]);
   const [loading, setLoading] = useState(connected);
+  const [error, setError] = useState("");
 
   const loadDoctors = async () => {
     if (!connected) {
+      setError("");
       setRemoteDoctors(getConnectedDoctors(patient));
       const revokedFromTeam = (patient.careTeam || [])
         .filter((m) => m.type === "doctor" && m.status === "revoked")
@@ -405,12 +407,15 @@ function Doctors({ data, setData, patient, onOpenInvitations, onManageSharing, o
       return;
     }
     setLoading(true);
+    setError("");
     try {
       const res = await fetchSharedDoctors();
       setRemoteDoctors((Array.isArray(res?.doctors) ? res.doctors : []).map(normalizeConnectedDoctor));
       setRemoteHistory((Array.isArray(res?.history) ? res.history : []).map(normalizeConnectedDoctor));
-    } catch {
-      setRemoteDoctors(getConnectedDoctors(patient));
+    } catch (err) {
+      setRemoteDoctors([]);
+      setRemoteHistory([]);
+      setError(err?.message || "Unable to reach MediSense backend to load connected doctors.");
     } finally {
       setLoading(false);
     }
@@ -458,6 +463,23 @@ function Doctors({ data, setData, patient, onOpenInvitations, onManageSharing, o
     return (
       <Card className="p-6 text-[13.5px]" style={{ color: COLORS.inkSoft }}>
         Loading connected doctors…
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card className="p-6 space-y-2.5">
+        <div className="font-semibold text-[15px]" style={{ color: COLORS.coral }}>Unable to load connected doctors</div>
+        <div className="text-[13px]" style={{ color: COLORS.inkSoft }}>{error}</div>
+        <button
+          type="button"
+          onClick={loadDoctors}
+          className="text-[13px] font-semibold px-3.5 py-2 rounded-[10px] text-white"
+          style={{ background: COLORS.primary }}
+        >
+          Retry
+        </button>
       </Card>
     );
   }
@@ -584,17 +606,20 @@ function Appointments({ data, setData, patient, onOpenInvitations }) {
   const [serverSlots, setServerSlots] = useState(null);
   const [serverAppts, setServerAppts] = useState(null);
   const [connectedDoctors, setConnectedDoctors] = useState(() => getConnectedDoctors(patient));
+  const [loadError, setLoadError] = useState("");
 
   const loadClinicData = async () => {
     if (!isConnected()) {
+      setLoadError("");
       setConnectedDoctors(getConnectedDoctors(patient));
       return;
     }
+    setLoadError("");
     try {
       const [availRes, apptRes, docsRes] = await Promise.all([
-        fetchAvailability().catch(() => null),
-        fetchAppointments().catch(() => null),
-        fetchSharedDoctors().catch(() => null),
+        fetchAvailability(),
+        fetchAppointments(),
+        fetchSharedDoctors(),
       ]);
       const docsList = (docsRes?.doctors || []).map(normalizeConnectedDoctor);
       setConnectedDoctors(docsList);
@@ -614,7 +639,9 @@ function Appointments({ data, setData, patient, onOpenInvitations }) {
       if (apptRes?.appointments) {
         setServerAppts(apptRes.appointments);
       }
-    } catch {}
+    } catch (err) {
+      setLoadError(err?.message || "Unable to load clinic schedule from MediSense server.");
+    }
   };
 
   useEffect(() => {
@@ -647,7 +674,7 @@ function Appointments({ data, setData, patient, onOpenInvitations }) {
     [connectedDoctors]
   );
 
-  const activeSlotsSource = serverSlots !== null ? serverSlots : (data.availability || []);
+  const activeSlotsSource = isConnected() ? (serverSlots || []) : (data.availability || []);
   const freeSlots = activeSlotsSource
     .filter((s) => {
       if (s.booked) return false;
@@ -775,7 +802,22 @@ function Appointments({ data, setData, patient, onOpenInvitations }) {
       </Card>
 
       <div className="font-semibold text-[15px] mb-3">{primaryDoc.name ? `${primaryDoc.name}'s open times` : "Available clinic times"}</div>
-      {connectedDoctors.length === 0 ? (
+      {loadError ? (
+        <Card className="p-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[14.5px]" style={{ color: COLORS.coral }}>Unable to load clinic schedule</div>
+            <div className="text-[13px] mt-0.5" style={{ color: COLORS.inkSoft }}>{loadError}</div>
+          </div>
+          <button
+            type="button"
+            onClick={loadClinicData}
+            className="text-[13px] font-semibold px-3.5 py-2 rounded-[10px] text-white"
+            style={{ background: COLORS.primary }}
+          >
+            Retry
+          </button>
+        </Card>
+      ) : connectedDoctors.length === 0 ? (
         <Card className="p-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="font-semibold text-[14.5px]">No doctor connected</div>
@@ -1154,7 +1196,7 @@ export default function CareHub({ data, setData, patient, updatePatient, initial
     }
     fetchSharedDoctors()
       .then((res) => setConnectedDoctors((res?.doctors || []).map(normalizeConnectedDoctor)))
-      .catch(() => setConnectedDoctors(getConnectedDoctors(patient)));
+      .catch(() => {});
     fetchPatientInvitations()
       .then((res) => setPendingInvitesCount((res?.invitations || []).filter((inv) => inv.status === "pending").length))
       .catch(() => {});

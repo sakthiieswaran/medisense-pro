@@ -39,7 +39,7 @@ services:
       - key: JWT_SECRET
         sync: false
       - key: CORS_ORIGIN
-        sync: false
+        value: https://medisense-pro.vercel.app
       - key: GEMINI_API_KEY
         sync: false
       - key: RESEND_API_KEY

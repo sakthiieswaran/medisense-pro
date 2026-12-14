@@ -1,1 +1,1 @@
-export { default } from "../api/health.js";
+export { default } from "../../api/health.js";

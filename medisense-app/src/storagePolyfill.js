@@ -50,8 +50,18 @@ window.storage = {
         localStorage.setItem(scopedKey(key), remote.value);
         return remote;
       } catch (err) {
-        window.storage.lastSyncError = err;
-        // Not on the backend yet (e.g. brand-new user) or offline — check scoped cache only
+        if (err?.status !== 404) {
+          window.storage.lastSyncError = err;
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("medisense:sync-status", {
+                detail: { ok: false, key, error: err?.message || "Failed to reach backend server." },
+              })
+            );
+          }
+          throw err;
+        }
+        // 404 = key not yet stored on server for a brand-new user
       }
     }
     const raw = localStorage.getItem(scopedKey(key));
@@ -60,60 +70,58 @@ window.storage = {
   },
 
   async set(key, value) {
-    localStorage.setItem(scopedKey(key), value);
     if (isConnected()) {
-      remoteSet(key, value)
-        .then((res) => {
-          window.storage.lastSyncError = null;
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("medisense:sync-status", {
-                detail: {
-                  ok: true,
-                  key,
-                  updatedAt: res?.updatedAt || new Date().toISOString(),
-                },
-              })
-            );
-          }
-        })
-        .catch((err) => {
-          window.storage.lastSyncError = err;
-          if (typeof window !== "undefined") {
-            window.dispatchEvent(
-              new CustomEvent("medisense:sync-status", {
-                detail: {
-                  ok: false,
-                  conflict: err.code === "SYNC_CONFLICT",
-                  key,
-                  error: err.message,
-                  serverUpdatedAt: err.serverUpdatedAt || null,
-                },
-              })
-            );
-          }
-        });
+      try {
+        const res = await remoteSet(key, value);
+        window.storage.lastSyncError = null;
+        localStorage.setItem(scopedKey(key), value);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("medisense:sync-status", {
+              detail: {
+                ok: true,
+                key,
+                updatedAt: res?.updatedAt || new Date().toISOString(),
+              },
+            })
+          );
+        }
+        return { key, value, shared: false, updatedAt: res?.updatedAt };
+      } catch (err) {
+        window.storage.lastSyncError = err;
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("medisense:sync-status", {
+              detail: {
+                ok: false,
+                conflict: err.code === "SYNC_CONFLICT",
+                key,
+                error: err.message,
+                serverUpdatedAt: err.serverUpdatedAt || null,
+              },
+            })
+          );
+        }
+        throw err;
+      }
     }
+    localStorage.setItem(scopedKey(key), value);
     return { key, value, shared: false };
   },
 
   async delete(key) {
     const target = scopedKey(key);
     const existed = localStorage.getItem(target) !== null;
-    localStorage.removeItem(target);
     if (isConnected()) {
-      remoteDelete(key).catch(() => {});
+      await remoteDelete(key);
     }
+    localStorage.removeItem(target);
     return { key, deleted: existed, shared: false };
   },
 
   async list(prefix) {
     if (isConnected()) {
-      try {
-        return await remoteList(prefix);
-      } catch {
-        // fall through to scoped local
-      }
+      return await remoteList(prefix);
     }
     const keys = Object.keys(readAll()).filter((k) => !prefix || k.startsWith(prefix));
     return { keys, prefix, shared: false };

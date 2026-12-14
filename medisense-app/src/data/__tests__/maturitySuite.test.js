@@ -226,4 +226,29 @@ describe("Product Maturity Frontend Suite: Toasts, Interactions, Sync Conflict, 
     const created = await createWellbeingEntry({ date: "2026-12-12", mood: "Very good", journal: "Great rest" });
     expect(created.entry.id).toBe("wb2");
   });
+
+  it("refuses silent local fallback in storagePolyfill when backend connection fails while connected", async () => {
+    vi.stubGlobal("window", globalThis);
+    if (typeof globalThis.CustomEvent !== "function") {
+      vi.stubGlobal("CustomEvent", class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } });
+    }
+    vi.stubGlobal("dispatchEvent", vi.fn());
+    localStorage.setItem("medisense_auth_token", "valid-jwt-token-placeholder-002");
+    localStorage.setItem("medisense_auth_user", JSON.stringify({ id: "u-conn", role: "patient" }));
+    await import("../../storagePolyfill.js");
+
+    // Backend 503 during storage.set must throw instead of silently saving to localStorage only
+    vi.stubGlobal("fetch", vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      headers: { get: () => "application/json" },
+      json: async () => ({ error: "Database unavailable" }),
+    })));
+    await expect(globalThis.window.storage.set("medisense_state_v2", JSON.stringify({ patients: [] }))).rejects.toThrow(/Database unavailable/);
+    expect(localStorage.getItem("medisense_storage:u-conn:medisense_state_v2")).toBeNull();
+
+    // Backend 503 during storage.get must throw instead of silently falling back to cached localStorage
+    localStorage.setItem("medisense_storage:u-conn:medisense_state_v2", JSON.stringify({ patients: [{ name: "Stale Cache" }] }));
+    await expect(globalThis.window.storage.get("medisense_state_v2")).rejects.toThrow(/Database unavailable/);
+  });
 });

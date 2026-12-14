@@ -74,6 +74,7 @@ function DoctorInviteWorkflow({ data, setData, onRefreshRoster }) {
 
   const [invitations, setInvitations] = useState([]);
   const [loadingInvites, setLoadingInvites] = useState(connected);
+  const [invitesError, setInvitesError] = useState("");
   const [cancellingId, setCancellingId] = useState(null);
 
   const loadInvitations = async () => {
@@ -83,15 +84,18 @@ function DoctorInviteWorkflow({ data, setData, onRefreshRoster }) {
         (inv) => !inv.doctorId || inv.doctorId === docId
       );
       setInvitations(localList);
+      setInvitesError("");
       setLoadingInvites(false);
       return;
     }
     setLoadingInvites(true);
+    setInvitesError("");
     try {
       const res = await fetchDoctorInvitations();
       setInvitations(Array.isArray(res?.invitations) ? res.invitations : []);
-    } catch {
+    } catch (err) {
       setInvitations([]);
+      setInvitesError(err?.message || "Unable to load doctor invitations from server.");
     } finally {
       setLoadingInvites(false);
     }
@@ -395,6 +399,21 @@ function DoctorInviteWorkflow({ data, setData, onRefreshRoster }) {
         <div className="font-semibold text-[15px] mb-2.5">Pending invitations ({pending.length})</div>
         {loadingInvites ? (
           <Card className="p-4 text-[13px]" style={{ color: COLORS.inkSoft }}>Loading invitations…</Card>
+        ) : invitesError ? (
+          <Card className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="font-semibold text-[13.5px]" style={{ color: COLORS.coral }}>Unable to load invitations</div>
+              <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>{invitesError}</div>
+            </div>
+            <button
+              type="button"
+              onClick={loadInvitations}
+              className="text-[12.5px] font-semibold px-3 py-1.5 rounded-[10px] text-white"
+              style={{ background: COLORS.primary }}
+            >
+              Retry
+            </button>
+          </Card>
         ) : pending.length === 0 ? (
           <EmptyState icon={Mail} title="No pending invitations" body="Invitations awaiting patient review will appear here with expiration dates." />
         ) : (
@@ -464,11 +483,13 @@ export function DoctorPatientsList({ data, setData, onSelect }) {
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState("attention");
   const [serverPatients, setServerPatients] = useState(null);
+  const [rosterError, setRosterError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const loadPatients = () => {
     if (!isConnected()) return;
     setLoading(true);
+    setRosterError("");
     fetchDoctorPatients()
       .then((res) => {
         if (Array.isArray(res?.patients)) {
@@ -498,7 +519,10 @@ export function DoctorPatientsList({ data, setData, onSelect }) {
           setServerPatients(mapped);
         }
       })
-      .catch(() => {})
+      .catch((err) => {
+        setServerPatients([]);
+        setRosterError(err?.message || "Unable to connect to MediSense server to load patients.");
+      })
       .finally(() => setLoading(false));
   };
 
@@ -519,7 +543,7 @@ export function DoctorPatientsList({ data, setData, onSelect }) {
     });
   }, [data?.patients, data?.doctor?.id]);
 
-  const patientList = serverPatients || offlineConsentedPatients;
+  const patientList = isConnected() ? (serverPatients || []) : offlineConsentedPatients;
 
   const visible = useMemo(() => {
     let list = patientList.filter((p) => p.name.toLowerCase().includes(search.toLowerCase()) || (p.conditions || "").toLowerCase().includes(search.toLowerCase()));
@@ -577,7 +601,24 @@ export function DoctorPatientsList({ data, setData, onSelect }) {
             </select>
           </div>
 
-          {visible.length === 0 && (
+          {rosterError && (
+            <Card className="p-5 mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-[14.5px]" style={{ color: COLORS.coral }}>Failed to load patients</div>
+                <div className="text-[12.5px] mt-0.5" style={{ color: COLORS.inkSoft }}>{rosterError}</div>
+              </div>
+              <button
+                type="button"
+                onClick={loadPatients}
+                className="text-[12.5px] font-semibold px-3.5 py-2 rounded-[10px] text-white"
+                style={{ background: COLORS.primary }}
+              >
+                Retry
+              </button>
+            </Card>
+          )}
+
+          {!rosterError && visible.length === 0 && (
             <Card className="p-6 text-center space-y-3">
               <EmptyState
                 icon={Users}
@@ -856,6 +897,8 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
   const targetId = patientId || initialPatient?.patientUserId || initialPatient?.id;
   const [remotePatient, setRemotePatient] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [detailError, setDetailError] = useState("");
+  const [detailStatus, setDetailStatus] = useState(null);
   const [serverAppts, setServerAppts] = useState([]);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -864,16 +907,22 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
   const [visitType, setVisitType] = useState(initialPatient?.nextVisit?.type || "Follow-up");
   const [consultNote, setConsultNote] = useState("");
 
-  useEffect(() => {
+  const loadDetail = () => {
     if (!isConnected() || !targetId) return;
     let active = true;
     setLoadingDetail(true);
+    setDetailError("");
+    setDetailStatus(null);
     Promise.all([
-      fetchDoctorPatientDetail(targetId).catch(() => null),
+      fetchDoctorPatientDetail(targetId).catch((err) => ({ __error: err })),
       fetchDoctorAppointments().catch(() => null),
     ]).then(([res, apptsRes]) => {
       if (!active) return;
-      if (res?.patient) {
+      if (res?.__error) {
+        setRemotePatient(null);
+        setDetailStatus(res.__error?.status || 0);
+        setDetailError(res.__error?.message || "Unable to load patient chart from server.");
+      } else if (res?.patient) {
         const sp = res.patient;
         setRemotePatient({
           ...sp,
@@ -903,9 +952,11 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
       if (active) setLoadingDetail(false);
     });
     return () => { active = false; };
-  }, [targetId, data?.doctor?.id]);
+  };
 
-  const patient = remotePatient || initialPatient;
+  useEffect(() => loadDetail(), [targetId, data?.doctor?.id]);
+
+  const patient = isConnected() ? remotePatient : initialPatient;
 
   useEffect(() => {
     setVisitDate(patient?.nextVisit?.date || "");
@@ -917,6 +968,47 @@ export function DoctorPatientDetail({ data, setData, patient: initialPatient, pa
     return (
       <div className="py-12 text-center text-[14px]" style={{ color: COLORS.inkSoft }}>
         Loading patient clinical chart…
+      </div>
+    );
+  }
+
+  if (isConnected() && detailError) {
+    const revoked = detailStatus === 403 || detailStatus === 404;
+    return (
+      <div>
+        <button onClick={onBack} className="inline-flex items-center gap-1.5 text-[13px] font-medium mb-4" style={{ color: COLORS.inkSoft }}>
+          <ChevronLeft size={15} /> Back to patients
+        </button>
+        <Card className="p-6 space-y-3">
+          <div className="flex items-center gap-2 font-semibold text-[16px]" style={{ color: COLORS.coral }}>
+            <Lock size={17} /> {revoked ? "Patient Access Revoked or Not Authorized" : "Unable to Load Patient Chart"}
+          </div>
+          <p className="text-[13.5px]" style={{ color: COLORS.inkSoft }}>
+            {revoked
+              ? "You do not have an active patient-consented relationship to view this patient's records."
+              : detailError}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {!revoked && (
+              <button
+                type="button"
+                onClick={loadDetail}
+                className="text-[13px] font-semibold px-4 py-2 rounded-[10px] text-white"
+                style={{ background: COLORS.primary }}
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBack}
+              className="text-[13px] font-medium px-4 py-2 rounded-[10px] border"
+              style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}
+            >
+              Back to roster
+            </button>
+          </div>
+        </Card>
       </div>
     );
   }
@@ -1140,35 +1232,42 @@ export function DoctorAvailability({ data, setData }) {
   const [time, setTime] = useState("");
   const [serverSlots, setServerSlots] = useState(null);
   const [serverAppts, setServerAppts] = useState([]);
+  const [availError, setAvailError] = useState("");
 
   const loadSlots = () => {
     if (!isConnected()) return;
+    setAvailError("");
     Promise.all([
-      fetchAvailability().catch(() => null),
-      fetchDoctorAppointments().catch(() => null),
-    ]).then(([availRes, apptRes]) => {
-      if (availRes?.slots) {
-        setServerSlots(
-          availRes.slots.map((s) => ({
-            id: s.id,
-            date: s.slot_date,
-            time: s.slot_time,
-            booked: Boolean(s.booked),
-            appointmentId: s.appointment_id,
-            patientId: null,
-            remote: true,
-          }))
-        );
-      }
-      if (apptRes?.appointments) setServerAppts(apptRes.appointments);
-    });
+      fetchAvailability(),
+      fetchDoctorAppointments(),
+    ])
+      .then(([availRes, apptRes]) => {
+        if (availRes?.slots) {
+          setServerSlots(
+            availRes.slots.map((s) => ({
+              id: s.id,
+              date: s.slot_date,
+              time: s.slot_time,
+              booked: Boolean(s.booked),
+              appointmentId: s.appointment_id,
+              patientId: null,
+              remote: true,
+            }))
+          );
+        }
+        if (apptRes?.appointments) setServerAppts(apptRes.appointments);
+      })
+      .catch((err) => {
+        setServerSlots([]);
+        setAvailError(err?.message || "Unable to load clinic availability from MediSense server.");
+      });
   };
 
   useEffect(() => {
     loadSlots();
   }, []);
 
-  const slotsSource = serverSlots !== null ? serverSlots : (data.availability || []);
+  const slotsSource = isConnected() ? (serverSlots || []) : (data.availability || []);
   const slots = [...slotsSource].sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   const duplicate = date && time && slotsSource.some((s) => s.date === date && s.time === time);
   const isPast = date && date < todayISO();
@@ -1220,6 +1319,23 @@ export function DoctorAvailability({ data, setData }) {
     <div>
       <Heading size={26} className="mb-1">Availability</Heading>
       <p className="text-[14px] mb-6" style={{ color: COLORS.inkSoft }}>Publish open times patients can book, and see who's booked what.</p>
+
+      {availError && (
+        <Card className="p-4 mb-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold text-[14px]" style={{ color: COLORS.coral }}>Failed to load clinic schedule</div>
+            <div className="text-[12.5px]" style={{ color: COLORS.inkSoft }}>{availError}</div>
+          </div>
+          <button
+            type="button"
+            onClick={loadSlots}
+            className="text-[12.5px] font-semibold px-3.5 py-1.5 rounded-[10px] text-white"
+            style={{ background: COLORS.primary }}
+          >
+            Retry
+          </button>
+        </Card>
+      )}
 
       <Card className="p-5 mb-6">
         <div className="font-semibold text-[14.5px] mb-3">Add an open slot</div>
@@ -1280,6 +1396,7 @@ export function DoctorProfile({ data, setData }) {
         await updateDoctorProfile(form);
       } catch (err) {
         toast(err.message || "Could not save to clinic server", "warning");
+        return;
       }
     }
     await setData({ ...data, doctor: form });

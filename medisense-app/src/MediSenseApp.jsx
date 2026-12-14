@@ -1,14 +1,14 @@
 import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
 import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from "react-router-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Pill, Search as SearchIcon } from "lucide-react";
+import { Pill, Search as SearchIcon, AlertTriangle } from "lucide-react";
 import {
   COLORS, FONT_STACK, FONT_IMPORT, ThemeProvider, ToastHost, toast, uid,
   STORAGE_KEY, SESSION_KEY, IconThemeToggle as IconThemeToggleBtn,
 } from "./shared.jsx";
 import { buildSeedData, emptyClinicData } from "./data/seed.js";
 import {
-  whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, isConnected, API_BASE,
+  whoAmI, logout as apiLogout, getToken, getCachedUser, remoteGet, remoteSet, isConnected, API_BASE, IS_API_CONFIGURED,
   checkSessionValidity, touchSessionActivity, expireSession, subscribeAuthSync, initSessionMeta, getSessionMeta,
 } from "./apiStorage.js";
 import { startForegroundReminderLoop } from "./lib/pushNotifications.js";
@@ -55,15 +55,31 @@ function RouteFallback() {
 function useMediSenseData() {
   const [data, setData] = useState(() => emptyClinicData());
   const [loading, setLoading] = useState(false);
+  const [syncError, setSyncError] = useState("");
+
+  useEffect(() => {
+    const onSyncStatus = (ev) => {
+      if (ev?.detail?.ok) setSyncError("");
+      else if (ev?.detail?.error) setSyncError(ev.detail.error);
+    };
+    window.addEventListener("medisense:sync-status", onSyncStatus);
+    return () => window.removeEventListener("medisense:sync-status", onSyncStatus);
+  }, []);
 
   const loadForActiveUser = useCallback(async () => {
     setLoading(true);
+    setSyncError("");
     try {
       const res = await window.storage.get(STORAGE_KEY, false);
       setData(JSON.parse(res.value));
-    } catch {
-      const seed = buildSeedData();
-      setData(seed);
+    } catch (err) {
+      const isMissingKey = err?.status === 404 || String(err?.message || "").startsWith("Key not found:");
+      if (!isMissingKey && isConnected()) {
+        const msg = err?.message || "Cannot reach MediSense backend server.";
+        setSyncError(msg);
+        throw err;
+      }
+      setData(ALLOW_DEMO && !IS_API_CONFIGURED ? buildSeedData() : emptyClinicData());
     } finally {
       setLoading(false);
     }
@@ -71,10 +87,19 @@ function useMediSenseData() {
 
   const persist = useCallback(async (next) => {
     setData(next);
-    try { await window.storage.set(STORAGE_KEY, JSON.stringify(next), false); } catch {}
+    try {
+      await window.storage.set(STORAGE_KEY, JSON.stringify(next), false);
+      setSyncError("");
+    } catch (err) {
+      if (isConnected()) {
+        const msg = err?.message || "Could not save changes to MediSense backend server.";
+        setSyncError(msg);
+        toast(msg, "warning", { groupKey: "sync-error" });
+      }
+    }
   }, []);
 
-  return { data, setData: persist, resetToSeed: () => setData(emptyClinicData()), loadForActiveUser, loading };
+  return { data, setData: persist, resetToSeed: () => { setSyncError(""); setData(emptyClinicData()); }, loadForActiveUser, loading, syncError, setSyncError };
 }
 
 function emptyPatient(name, customId = null, email = "") {
@@ -140,7 +165,7 @@ function DoctorDetailRoute({ data, setData, onBack }) {
 
 /* -------------------------------- app shell -------------------------------- */
 
-function AppShell({ data, setData, session, onLogout }) {
+function AppShell({ data, setData, session, onLogout, syncError, onRetrySync }) {
   const { role, patientId, offlineDemo } = session;
   const [navParams, setNavParams] = useState({});
   const [moreOpen, setMoreOpen] = useState(false);
@@ -305,6 +330,28 @@ function AppShell({ data, setData, session, onLogout }) {
           </div>
 
           <main id="main-content" className="p-3.5 sm:p-6 md:p-7 lg:p-8 pb-[calc(env(safe-area-inset-bottom)+88px)] md:pb-8 max-w-6xl mx-auto">
+            {syncError && (
+              <div
+                role="alert"
+                className="mb-4 px-4 py-3 rounded-[14px] border flex flex-wrap items-center justify-between gap-3 text-[13px]"
+                style={{ background: COLORS.dangerSoft, borderColor: COLORS.coral, color: COLORS.coral }}
+              >
+                <div className="flex items-center gap-2 font-medium">
+                  <AlertTriangle size={16} className="flex-shrink-0" />
+                  <span>Backend connection issue: {syncError}</span>
+                </div>
+                {onRetrySync && (
+                  <button
+                    type="button"
+                    onClick={() => onRetrySync().catch(() => {})}
+                    className="text-[12.5px] font-semibold px-3 py-1.5 rounded-[10px] text-white"
+                    style={{ background: COLORS.coral }}
+                  >
+                    Retry sync
+                  </button>
+                )}
+              </div>
+            )}
             <ErrorBoundary resetKey={location.pathname} onReset={() => goTo(role === "doctor" ? "patients" : role === "caregiver" ? "caregiver" : "today")}>
               <Suspense fallback={<RouteFallback />}>
                 <div key={location.pathname} style={{ animation: "fadeIn 0.18s ease-out" }}>
@@ -365,18 +412,100 @@ function AppShell({ data, setData, session, onLogout }) {
 /* ------------------------------------ root app ----------------------------------- */
 
 export default function MediSenseApp() {
-  const { data, setData, resetToSeed, loadForActiveUser, loading } = useMediSenseData();
+  const { data, setData, resetToSeed, loadForActiveUser, loading, syncError } = useMediSenseData();
   const [session, setSession] = useState(null);
   const [sessionNotice, setSessionNotice] = useState("");
+  const [startupError, setStartupError] = useState("");
   const [authChecking, setAuthChecking] = useState(true);
   const navigate = useNavigate();
   const initStartedRef = useRef(false);
+
+  const bootstrapSession = useCallback(async () => {
+    setAuthChecking(true);
+    setStartupError("");
+    try {
+      const token = getToken();
+      if (token) {
+        const validity = checkSessionValidity();
+        if (!validity.valid) {
+          expireSession(validity.reason, validity.message);
+          return;
+        }
+        try {
+          const user = await whoAmI();
+          if (user) {
+            await loadForActiveUser();
+            const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
+            const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
+            setSession({
+              loggedIn: true,
+              role: user.role,
+              name: user.name,
+              userId: user.id,
+              patientId: saved?.patientId,
+              offlineDemo: Boolean(user.offline),
+            });
+            if (!getSessionMeta()) initSessionMeta(user);
+            else touchSessionActivity();
+            return;
+          }
+        } catch (err) {
+          const postValidity = checkSessionValidity();
+          if (postValidity.valid && getToken()) {
+            const cached = getCachedUser();
+            if (IS_API_CONFIGURED && cached && !cached.offline) {
+              setStartupError(
+                err?.message || `Cannot connect to the MediSense backend server (${API_BASE}). Please retry or verify the backend service is running.`
+              );
+              return;
+            }
+            if (cached) {
+              await loadForActiveUser();
+              const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
+              const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
+              setSession({
+                loggedIn: true,
+                role: cached.role,
+                name: cached.name,
+                userId: cached.id,
+                patientId: saved?.patientId,
+                offlineDemo: Boolean(cached.offline),
+              });
+              if (!getSessionMeta()) initSessionMeta(cached);
+              else touchSessionActivity();
+              return;
+            }
+          }
+        }
+      }
+
+      if (ALLOW_DEMO) {
+        const s = await window.storage.get(SESSION_KEY, false).catch(() => null);
+        const parsed = s ? JSON.parse(s.value) : null;
+        if (parsed?.loggedIn && parsed?.offlineDemo) {
+          const validity = checkSessionValidity();
+          if (validity.valid) {
+            await loadForActiveUser();
+            setSession(parsed);
+            if (!getSessionMeta()) initSessionMeta({ id: parsed.userId });
+            else touchSessionActivity();
+          } else {
+            setSessionNotice(validity.message);
+            try { await window.storage.delete(SESSION_KEY); } catch {}
+          }
+        }
+      }
+    } finally {
+      setAuthChecking(false);
+    }
+  }, [loadForActiveUser]);
 
   // Verify existing server JWT or explicit dev offline demo session on startup (once per boot)
   useEffect(() => {
     const onAuthExpired = (ev) => {
       const msg = ev?.detail?.message || "Your session has expired. Please sign in again.";
       setSession(null);
+      setStartupError("");
       resetToSeed();
       setSessionNotice(msg);
       toast(msg, "warning");
@@ -388,6 +517,7 @@ export default function MediSenseApp() {
       if (!msg?.type) return;
       if (msg.type === "LOGOUT" || msg.type === "EXPIRED") {
         setSession(null);
+        setStartupError("");
         resetToSeed();
         if (msg.type === "EXPIRED") {
           setSessionNotice(msg.message || "Your session expired. Please sign in again.");
@@ -411,80 +541,7 @@ export default function MediSenseApp() {
 
     if (!initStartedRef.current) {
       initStartedRef.current = true;
-      (async () => {
-        try {
-          const token = getToken();
-          if (token) {
-            const validity = checkSessionValidity();
-            if (!validity.valid) {
-              expireSession(validity.reason, validity.message);
-              setAuthChecking(false);
-              return;
-            }
-            try {
-              const user = await whoAmI();
-              if (user) {
-                await loadForActiveUser();
-                const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
-                const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
-                setSession({
-                  loggedIn: true,
-                  role: user.role,
-                  name: user.name,
-                  userId: user.id,
-                  patientId: saved?.patientId,
-                  offlineDemo: Boolean(user.offline),
-                });
-                if (!getSessionMeta()) initSessionMeta(user);
-                else touchSessionActivity();
-                setAuthChecking(false);
-                return;
-              }
-            } catch {
-              const postValidity = checkSessionValidity();
-              if (postValidity.valid && getToken()) {
-                const cached = getCachedUser();
-                if (cached) {
-                  await loadForActiveUser();
-                  const savedRaw = await window.storage.get(SESSION_KEY, false).catch(() => null);
-                  const saved = savedRaw ? JSON.parse(savedRaw.value) : null;
-                  setSession({
-                    loggedIn: true,
-                    role: cached.role,
-                    name: cached.name,
-                    userId: cached.id,
-                    patientId: saved?.patientId,
-                    offlineDemo: Boolean(cached.offline),
-                  });
-                  if (!getSessionMeta()) initSessionMeta(cached);
-                  else touchSessionActivity();
-                  setAuthChecking(false);
-                  return;
-                }
-              }
-            }
-          }
-
-          if (ALLOW_DEMO) {
-            const s = await window.storage.get(SESSION_KEY, false).catch(() => null);
-            const parsed = s ? JSON.parse(s.value) : null;
-            if (parsed?.loggedIn && parsed?.offlineDemo) {
-              const validity = checkSessionValidity();
-              if (validity.valid) {
-                await loadForActiveUser();
-                setSession(parsed);
-                if (!getSessionMeta()) initSessionMeta({ id: parsed.userId });
-                else touchSessionActivity();
-              } else {
-                setSessionNotice(validity.message);
-                try { await window.storage.delete(SESSION_KEY); } catch {}
-              }
-            }
-          }
-        } finally {
-          setAuthChecking(false);
-        }
-      })();
+      bootstrapSession();
     }
 
     return () => {
@@ -687,14 +744,42 @@ export default function MediSenseApp() {
     <ThemeProvider>
       <div className="medisense-scroll-root" style={{ height: "100vh", overflow: "auto", background: COLORS.bg }}>
         <ToastHost />
-        {!session?.loggedIn ? (
+        {startupError ? (
+          <div style={{ background: COLORS.bg, minHeight: "100vh", fontFamily: FONT_STACK }} className="flex items-center justify-center p-6">
+            <div className="max-w-md w-full rounded-[20px] border p-6 text-center space-y-4" style={{ background: COLORS.card, borderColor: COLORS.hair }}>
+              <div className="w-12 h-12 rounded-full mx-auto flex items-center justify-center" style={{ background: COLORS.dangerSoft }}>
+                <AlertTriangle size={22} color={COLORS.coral} />
+              </div>
+              <div className="text-[18px] font-bold" style={{ color: COLORS.ink }}>MediSense Server Unavailable</div>
+              <p className="text-[13.5px]" style={{ color: COLORS.inkSoft }}>{startupError}</p>
+              <div className="flex flex-wrap justify-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={bootstrapSession}
+                  className="text-[13.5px] font-semibold px-4 py-2.5 rounded-[12px] text-white"
+                  style={{ background: COLORS.primary }}
+                >
+                  Retry connection
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => { setStartupError(""); await handleLogout(); }}
+                  className="text-[13.5px] font-medium px-4 py-2.5 rounded-[12px] border"
+                  style={{ borderColor: COLORS.hair, color: COLORS.inkSoft }}
+                >
+                  Sign out
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : !session?.loggedIn ? (
           <LoginPage
             onAuthenticated={handleAuthenticated}
             onOfflineDemo={ALLOW_DEMO ? handleOfflineDemo : undefined}
             sessionNotice={sessionNotice}
           />
         ) : (
-          <AppShell data={data} setData={setData} session={session} onLogout={handleLogout} />
+          <AppShell data={data} setData={setData} session={session} onLogout={handleLogout} syncError={syncError} onRetrySync={loadForActiveUser} />
         )}
       </div>
     </ThemeProvider>

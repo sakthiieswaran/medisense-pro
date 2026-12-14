@@ -9,6 +9,7 @@ import { createOnlineBackup, listBackupFiles, verifyBackupRestore } from "../bac
 import vercelInteractionsHandler from "../../../api/interactions/check.js";
 import vercelResetHandler from "../../../api/send-reset-code.js";
 import vercelHealthHandler from "../../../api/health.js";
+import appReexportedHealthHandler from "../../api/health.js";
 import { applyServerlessCors } from "../../../api/_shared.js";
 
 const TEST_SECRET = "DeploymentInfraValidationSecret-LongRandomHex-2026";
@@ -205,11 +206,136 @@ describe("Deployment Infrastructure: Persistent DATA_DIR, Health Checks, Online 
       assert.equal(resHealthOk.result.statusCode, 200);
       assert.equal(resHealthOk.result.parsed.ok, true);
       assert.equal(resHealthOk.result.parsed.mode, "serverless");
+
+      const resReexportOk = makeMockRes();
+      appReexportedHealthHandler({ method: "GET", headers: { origin: "https://medisense-pro.vercel.app" } }, resReexportOk);
+      assert.equal(resReexportOk.result.statusCode, 200);
+      assert.equal(resReexportOk.result.parsed.ok, true);
     } finally {
       if (prevEnv !== undefined) process.env.VERCEL_ENV = prevEnv;
       else delete process.env.VERCEL_ENV;
       if (prevOrigins !== undefined) process.env.ALLOWED_ORIGINS = prevOrigins;
       else delete process.env.ALLOWED_ORIGINS;
+    }
+  });
+
+  it("validates render.yaml production disk config and persists doctor-patient consent invitations across backend restarts", async () => {
+    const renderYamlPath = path.resolve(import.meta.dirname, "../../../render.yaml");
+    const renderYaml = fs.readFileSync(renderYamlPath, "utf8");
+    assert.ok(renderYaml.includes("rootDir: medisense-app/server"));
+    assert.ok(renderYaml.includes("mountPath: /var/data"));
+    assert.ok(renderYaml.includes("value: /var/data"));
+    assert.ok(renderYaml.includes("healthCheckPath: /api/health"));
+    assert.ok(renderYaml.includes("https://medisense-pro.vercel.app"));
+
+    const dataMount = makeTempDir("medisense-consent-restart-");
+    const boot = async () => {
+      const app = createApp({
+        dataDir: dataMount,
+        nodeEnv: "production",
+        jwtSecret: TEST_SECRET,
+        corsOrigin: "https://medisense-pro.vercel.app",
+        doctorInviteCode: "CLINIC-RENDER-TEST",
+        disableRateLimit: true,
+        backupEnabled: false,
+        env: {
+          NODE_ENV: "production",
+          JWT_SECRET: TEST_SECRET,
+          CORS_ORIGIN: "https://medisense-pro.vercel.app",
+          DATA_DIR: dataMount,
+          DOCTOR_INVITE_CODE: "CLINIC-RENDER-TEST",
+          ENABLE_DEMO_ACCOUNTS: "false",
+        },
+      });
+      const srv = await startHttp(app);
+      return { app, srv };
+    };
+
+    const instance1 = await boot();
+    let patToken;
+    let docToken;
+    let docId;
+    let invId;
+    try {
+      const patRes = await fetch(`${instance1.srv.baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Restart Patient",
+          email: "pat.restart@medisense.test",
+          password: "Password123",
+          role: "patient",
+          consentPrivacy: true,
+          consentHealthProcessing: true,
+        }),
+      }).then((r) => r.json());
+      patToken = patRes.token;
+
+      const docRes = await fetch(`${instance1.srv.baseUrl}/api/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Dr. Restart",
+          email: "doc.restart@medisense.test",
+          password: "Password123",
+          role: "doctor",
+          inviteCode: "CLINIC-RENDER-TEST",
+          consentPrivacy: true,
+          consentHealthProcessing: true,
+        }),
+      }).then((r) => r.json());
+      docToken = docRes.token;
+      docId = docRes.user.id;
+
+      const sendInv = await fetch(`${instance1.srv.baseUrl}/api/doctor/invitations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${docToken}` },
+        body: JSON.stringify({ patientEmail: "pat.restart@medisense.test", message: "Persisted across restart" }),
+      });
+      assert.equal(sendInv.status, 201);
+      invId = (await sendInv.json()).invitation.id;
+
+      const acceptInv = await fetch(`${instance1.srv.baseUrl}/api/care/invitations/${invId}/accept`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${patToken}` },
+        body: JSON.stringify({ permissions: { vitals: true, medications: true, records: false } }),
+      });
+      assert.equal(acceptInv.status, 200);
+    } finally {
+      instance1.app.locals.shutdown();
+      instance1.srv.srv.closeAllConnections?.();
+      instance1.srv.srv.close();
+    }
+
+    // Boot fresh Express instance pointing at the same persistent DATA_DIR
+    const instance2 = await boot();
+    try {
+      const roster = await fetch(`${instance2.srv.baseUrl}/api/doctor/patients`, {
+        headers: { Authorization: `Bearer ${docToken}` },
+      }).then((r) => r.json());
+      assert.equal(roster.patients.length, 1);
+      assert.equal(roster.patients[0].patientName, "Restart Patient");
+
+      const revokeRes = await fetch(`${instance2.srv.baseUrl}/api/care/doctors/${docId}/revoke`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${patToken}` },
+      });
+      assert.equal(revokeRes.status, 200);
+
+      const postRevoke = await fetch(`${instance2.srv.baseUrl}/api/doctor/patients`, {
+        headers: { Authorization: `Bearer ${docToken}` },
+      }).then((r) => r.json());
+      assert.equal(postRevoke.patients.length, 0);
+
+      const invAfter = await fetch(`${instance2.srv.baseUrl}/api/care/invitations`, {
+        headers: { Authorization: `Bearer ${patToken}` },
+      }).then((r) => r.json());
+      const invObj = invAfter.invitations.find((x) => x.id === invId);
+      assert.ok(invObj.auditTrail.some((e) => e.eventType === "RELATIONSHIP_REVOKED"));
+    } finally {
+      instance2.app.locals.shutdown();
+      instance2.srv.srv.closeAllConnections?.();
+      instance2.srv.srv.close();
     }
   });
 });

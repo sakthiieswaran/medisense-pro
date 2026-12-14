@@ -29,7 +29,7 @@ This guide covers configuring, validating, building, and deploying the MediSense
 | `ENABLE_DEMO_ACCOUNTS` | **Must not be `true`** | `true` in dev, `false` in prod | Setting `ENABLE_DEMO_ACCOUNTS=true` when `NODE_ENV=production` refuses server startup. |
 | `ENABLE_OPENFDA_LOOKUP` | Optional | `true` | Enables live OpenFDA Drug Labeling API fallback when curated rules have no hit. |
 | `GEMINI_API_KEY` | Needed for AI Insights & Report Summarizer | Unset | Read strictly server-side. Without it, AI endpoints return HTTP `503` (`AI_NOT_CONFIGURED`). |
-| `GEMINI_MODEL` | Optional | `gemini-2.5-flash` | Gemini model ID used by `@google/generative-ai`. |
+| `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Gemini model ID used by `@google/genai`. |
 | `SUPABASE_URL` | Needed if using cloud file storage | Unset | `https://<project-ref>.supabase.co`. Must be set together with `SUPABASE_SERVICE_KEY`. |
 | `SUPABASE_SERVICE_KEY` | Needed if using cloud file storage | Unset | Supabase `service_role` secret key (server-side only). |
 | `SUPABASE_BUCKET` | Optional | `medisense-documents` | Private Supabase Storage bucket name. |
@@ -120,8 +120,8 @@ Your backend platform must provide **Node.js >= 24** (`node:sqlite` is built int
 
 ### Platform Notes
 - **Render (Web Service):**
-  - Choose Node 24+ (via Render Node version env `NODE_VERSION=24` or `.nvmrc` / `engines` if supported by host).
-  - **CRITICAL:** Render's filesystem is ephemeral by default. Attach a **Render Persistent Disk** mounted at `/opt/render/project/src/medisense-app/server/data` (or matching your repo mount path so `server/data/medisense.sqlite` persists across restarts and deploys), **and** configure Supabase Storage for medical document uploads (`server/uploads/` is otherwise ephemeral).
+  - Choose Node 24+ (`.node-version` / `engines.node` specifies `24.19.0` / `>=22.13.0 <25.0.0`), deployed via root `render.yaml` (`rootDir: medisense-app/server`).
+  - **CRITICAL:** Render's filesystem is ephemeral by default. Attach a **Render Persistent Disk** mounted at `/var/data` and set `DATA_DIR=/var/data` (preconfigured in `render.yaml`) so `medisense.sqlite`, `uploads/`, and `backups/` persist across restarts and deploys. Optionally configure Supabase Storage for cloud document backups.
 - **Railway / Fly.io / VPS (systemd + Nginx/Caddy TLS):**
   - Mount a persistent volume to `medisense-app/server/data` for `medisense.sqlite` and configure HTTPS termination at the reverse proxy (`trust proxy` is enabled in `server/index.js`).
 
